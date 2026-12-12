@@ -133,3 +133,7 @@ Pontos importantes:
 - `docs/process/VERIFICATION-EFFICIENCY-GOVERNANCE.md` — verificação proporcional ao risco para Work Units.
 
 Esta página em português existe como ponto de entrada acessível e resumido. A documentação normativa permanece nos arquivos técnicos correspondentes.
+
+## Engenharia de sistemas completos
+
+[Perfil opcional full-system/v1](docs/process/FULL-SYSTEM-V1.md) com descoberta, aprovações, rastreabilidade e verificação de entrega.

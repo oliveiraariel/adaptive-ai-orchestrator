@@ -25,6 +25,7 @@ from application.run_orchestration import (
     RunOrchestrationError,
     RunOrchestrationRequest,
 )
+from application.engineering import Baseline
 from application.governed_takeover import GovernedTakeoverStore, GovernedTakeoverError
 from application.investigation_strategy import RuntimeRecoveryStrategist
 from application.persistent_recovery import PersistentRecoveryCoordinator
@@ -1194,17 +1195,22 @@ def _orchestrate(args: argparse.Namespace) -> int:
             ),
         )
 
+        # Reject invalid opt-in state before reserving a new controller.
+        engineering = Baseline.load(Path(args.project_root).expanduser())
         if args.plan_only:
             planning_request = ProjectPlanningRequest(
                 objective=args.objective,
                 scope=args.scope,
-                context=tuple(args.context),
+                context=tuple(args.context) + ((engineering.instruction,) if engineering else ()),
                 constraints=tuple(args.constraint),
                 agent=args.planner_agent or args.agent,
                 max_work_units=args.max_work_units,
                 max_concurrency=profile_max_concurrency,
             )
             plan = planner.plan(planning_request)
+            if engineering:
+                for unit in plan.work_units:
+                    engineering.check(unit, planning_request.constraints)
             observability.emit(
                 "orchestration_completed", orchestration_id=orchestration_id,
                 status="PLANNED", mode="plan-only",
@@ -1334,6 +1340,8 @@ def _orchestrate(args: argparse.Namespace) -> int:
             checkpoint_store.save(orchestration_id, {
                 "orchestration_id": orchestration_id,
                 "phase": "ADMITTED",
+                **({"engineering": {"phase": engineering.phase, "revision": engineering.revision}}
+                   if engineering else {}),
                 "request": runner._request_to_payload(request),
                 "desired_state": "RUNNING",
                 "terminal": False,
@@ -1616,6 +1624,15 @@ def _project_checkpoint_status_payload(
         "pending_replan": bool(checkpoint.get("pending_replan", False)),
         "replan_count": checkpoint.get("replan_count", 0),
     }
+    if isinstance(checkpoint.get("engineering"), dict):
+        payload["engineering"] = {
+            **checkpoint["engineering"],
+            "blocks": [
+                {"unit": r.get("work_unit_id"), "reason": r["reason"]}
+                for r in (records or []) if isinstance(r, dict)
+                and str(r.get("reason")).startswith("engineering-gate:")
+            ],
+        }
     if isinstance(reconciliation_decisions, list):
         payload["practical_test_ready_work_unit_ids"] = practical_test_ready
         payload["reconciliation_decision_count"] = len(reconciliation_decisions)

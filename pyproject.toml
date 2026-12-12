@@ -12,6 +12,7 @@ dependencies = [
 ]
 
 [project.scripts]
+adaptive-engineering = "adaptive_orchestrator.engineering_cli:main"
 adaptive-orchestrator = "adaptive_orchestrator.resilient_cli:main"
 
 [project.optional-dependencies]
