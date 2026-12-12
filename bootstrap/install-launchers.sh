@@ -96,6 +96,17 @@ ENGINEERING_WRAPPER="$BIN_DIR/adaptive-engineering"
 } > "$ENGINEERING_WRAPPER"
 chmod 755 "$ENGINEERING_WRAPPER"
 
+{
+  echo '#!/usr/bin/env bash'
+  printf 'exec %q "$@"\n' "$ADAPTIVE_REPO_ROOT/.venv/bin/adaptive-project"
+} > "$BIN_DIR/adaptive-project"
+chmod 755 "$BIN_DIR/adaptive-project"
+{
+  echo '#!/usr/bin/env bash'
+  printf 'exec bash %q "$@"\n' "$SCRIPT_DIR/project-service.sh"
+} > "$BIN_DIR/adaptive-project-service"
+chmod 755 "$BIN_DIR/adaptive-project-service"
+
 VERIFY_WRAPPER="$BIN_DIR/adaptive-openclaw-verify"
 {
   echo '#!/usr/bin/env bash'

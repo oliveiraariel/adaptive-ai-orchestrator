@@ -444,6 +444,11 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                 terminal=terminal,
                 engineering_status={
                     "revision": revision,
+                    "project_id": baseline.project_id,
+                    "activities_by_unit": {
+                        key: sorted(set(baseline.activity_ids).intersection(spec.inputs))
+                        for key, spec in specs.items()
+                    },
                     "phase": baseline.phase,
                     "interview_total": baseline.interview_total,
                     "interview_resolved": baseline.interview_resolved,

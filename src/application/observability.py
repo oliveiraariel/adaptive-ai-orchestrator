@@ -31,7 +31,7 @@ class JsonlObservabilitySink:
     """Append-only, allowlisted operational events; never stores raw payloads."""
 
     _fields = {
-        "engineering_phase", "interview_total", "interview_resolved",
+        "project_id", "engineering_phase", "interview_total", "interview_resolved",
         "event_id", "timestamp", "session_id", "orchestration_id", "work_unit_id",
         "execution_id", "external_id", "role", "skills",
         "model", "provider", "thinking", "attempt", "wave", "status", "verdict",
