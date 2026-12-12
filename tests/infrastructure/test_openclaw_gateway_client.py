@@ -731,7 +731,9 @@ def test_gateway_automatically_fails_over_k27_to_luna_oauth_on_rate_limit(
         fallback_message["configuration"]["policy_constraints"]
     )
 
-def test_gateway_uses_full_kimi_luna_laguna_chain(monkeypatch) -> None:
+def test_gateway_uses_full_kimi_luna_laguna_chain(monkeypatch, tmp_path) -> None:
+    # Simulated 429s must neither inherit nor modify a user's persistent cooldowns.
+    monkeypatch.setenv("ADAPTIVE_QUOTA_CONTINUITY_PATH", str(tmp_path / "quota.json"))
     monkeypatch.setenv("ADAPTIVE_OPENAI_OAUTH_PROFILE", "openai:oauth-primary")
     monkeypatch.setenv("ADAPTIVE_OPENAI_SECONDARY_OAUTH_PROFILE", "openai:oauth-secondary")
     monkeypatch.setenv("ADAPTIVE_OPENROUTER_AUTH_PROFILE", "openrouter:default")

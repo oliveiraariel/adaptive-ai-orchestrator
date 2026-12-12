@@ -10,6 +10,7 @@ from typing import Callable, Sequence
 from uuid import uuid4
 
 from application.agent_runtime import AgentRuntimeResult, AgentRuntimeStatus
+from application.engineering import Baseline
 from application.governed_takeover import GovernedTakeoverStore
 from application.execution_liveness import ExecutionLivenessTimeout
 from application.completion_integrity import parse_worker_completion
@@ -169,6 +170,16 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
     ) -> ProjectOrchestrationResult:
         observability = observability or NullObservabilitySink()
         orchestration_id = request.orchestration_id or uuid4().hex
+        try:
+            baseline = Baseline.load(getattr(self._checkpoint_store, "project_root", None))
+        except (ValueError, RuntimeError, OSError) as exc:
+            raise ProjectOrchestrationError(f"Engineering baseline invalid: {exc}") from exc
+        revision = baseline.revision if baseline else None
+        if (checkpoint and ("plan" in checkpoint or "engineering" in checkpoint)
+                and checkpoint.get("engineering", {}).get("revision") != revision):
+            raise ProjectOrchestrationError("Engineering baseline changed. Review and start a fresh run.")
+        if baseline and baseline.instruction not in request.context:
+            request = replace(request, context=(*request.context, baseline.instruction))
         planning_request = ProjectPlanningRequest(
             objective=request.objective,
             scope=request.scope,
@@ -430,14 +441,47 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                 active=tuple(active.values()),
                 active_started_at=active_started_at,
                 terminal=terminal,
+                engineering_status={
+                    "revision": revision,
+                    "phase": baseline.phase,
+                    "criteria_by_unit": {
+                        key: sorted(baseline.criteria.intersection(spec.inputs))
+                        for key, spec in specs.items()
+                    },
+                } if baseline else None,
                 force_pause=quota_halted,
             )
+
+        def engineering_blocked(unit_id: str) -> bool:
+            if baseline is None:
+                return False
+            try:
+                baseline.check(specs[unit_id], request.constraints)
+                return False
+            except (ValueError, RuntimeError, OSError) as exc:
+                reason = f"engineering-gate: {exc}"
+            work_units[unit_id].mark_blocked()
+            records.append(WorkUnitExecutionRecord(
+                work_unit_id=unit_id, role=specs[unit_id].role,
+                wave=dispatch_generation, attempt=attempts[unit_id],
+                status=WorkUnitState.BLOCKED.value,
+                skills=skill_sets.get(unit_id, ()),
+                verdict=EvaluationVerdict.BLOCKED.value, reason=reason,
+                strategy=strategy_generations[unit_id],
+            ))
+            observability.emit(
+                "work_unit_status_changed", orchestration_id=orchestration_id,
+                work_unit_id=unit_id, role=specs[unit_id].role,
+                status="BLOCKED", verdict="BLOCKED", reason=reason,
+            )
+            return True
 
         def _reconcile_existing_authoritative_completion(
             work_unit_id: str,
         ) -> bool:
             if (
-                not request.pragmatic_low_criticality_acceptance
+                baseline is not None
+                or not request.pragmatic_low_criticality_acceptance
                 or request.execution_policy.require_independent_review
                 or specs[work_unit_id].criticality != 0
                 or work_units[work_unit_id].state
@@ -1496,7 +1540,10 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                         )
                     )
                 ready_ids = [item for item in ready_ids if item not in human_ready]
-                if human_ready:
+                held = {item for item in ready_ids if engineering_blocked(item)}
+                if held:
+                    ready_ids = [item for item in ready_ids if item not in held]
+                if human_ready or held:
                     persist()
 
                 now = time.time()
@@ -1805,6 +1852,10 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                             persist()
                             continue
 
+                        if engineering_blocked(work_unit_id):
+                            self._claims.release(outcome.claim)
+                            persist()
+                            continue
                         record, replan_signal = self._finalize_result(
                             outcome=outcome,
                             runtime_result=runtime_result,
@@ -2444,6 +2495,7 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
         active: Sequence[tuple[DispatchOutcome, int]],
         active_started_at: dict[str, float],
         terminal: bool,
+        engineering_status: dict | None = None,
         force_pause: bool = False,
     ) -> None:
         if self._checkpoint_store is None:
@@ -2478,6 +2530,7 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
         payload = {
             "orchestration_id": orchestration_id,
             "phase": "EXECUTION",
+            **({"engineering": engineering_status} if engineering_status else {}),
             "desired_state": ("PAUSED" if force_pause else desired_state),
             "request": self._request_to_payload(request),
             "plan": self._plan_to_payload(plan),

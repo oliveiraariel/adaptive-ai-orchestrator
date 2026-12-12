@@ -457,3 +457,7 @@ Use `--session-id` (or `ADAPTIVE_SESSION_ID`) to associate multiple bounded
 executions with one conversational session. The session identifier is
 observability metadata only: each execution still has its own
 `orchestration_id` and emits a terminal lifecycle event when finished.
+
+## Engenharia de sistemas completos
+
+[Perfil opcional full-system/v1](docs/process/FULL-SYSTEM-V1.md) com descoberta, aprovações, rastreabilidade e verificação de entrega.
