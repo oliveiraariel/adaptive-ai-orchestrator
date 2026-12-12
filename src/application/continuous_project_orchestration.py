@@ -209,6 +209,7 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
             "orchestration_started",
             orchestration_id=orchestration_id,
             recovered=checkpoint is not None,
+            **(baseline.telemetry() if baseline else {}),
             phase="ADMITTED" if admission_only else "EXECUTION",
             mode="project",
         )
@@ -444,6 +445,8 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                 engineering_status={
                     "revision": revision,
                     "phase": baseline.phase,
+                    "interview_total": baseline.interview_total,
+                    "interview_resolved": baseline.interview_resolved,
                     "criteria_by_unit": {
                         key: sorted(baseline.criteria.intersection(spec.inputs))
                         for key, spec in specs.items()

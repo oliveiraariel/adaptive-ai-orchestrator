@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -9,63 +10,129 @@ from tempfile import NamedTemporaryFile
 from application.engineering import (
     Baseline, MANIFEST, PHASES, digest, evidence, local, read, require, validate_manifest,
 )
+from application.phase_interview import STATES, record, seal, view
 
 
-def main(argv=None):
+def _parser():
     parser = argparse.ArgumentParser(prog="adaptive-engineering")
     parser.add_argument("--root", type=Path, default=Path.cwd())
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("init").add_argument("--profile", required=True, type=Path)
+    commands.add_parser("init").add_argument("--profile", type=Path)
     commands.add_parser("status")
+    commands.add_parser("interview")
     for action in ("approve", "reopen"):
         cmd = commands.add_parser(action)
         cmd.add_argument("--phase", choices=PHASES, required=True)
         cmd.add_argument("--by", required=True)
-    args = parser.parse_args(argv)
-    root = args.root.resolve(strict=True)
+    ask = commands.add_parser("ask")
+    ask.add_argument("--id", required=True)
+    ask.add_argument("--after", action="append", default=[])
+    ask.add_argument("--doc", action="append", required=True)
+    ask.add_argument("--text", required=True)
+    answer = commands.add_parser("answer")
+    answer.add_argument("--id", required=True)
+    answer.add_argument("--by", required=True)
+    answer.add_argument("--state", choices=STATES, required=True)
+    answer.add_argument("--text", help="Omit to read the answer from stdin")
+    return parser
+
+
+def _edit(root, data, args):
+    index = len(data["approvals"])
+    now = datetime.now(timezone.utc).isoformat()
+    if args.action == "reopen":
+        require(args.by.strip(), "named reviewer required")
+        first = PHASES.index(args.phase)
+        require(first < index, "phase not approved")
+        previous = {}
+        for phase in data["phases"][first:]:
+            if "answers" in phase:
+                previous[phase["id"]] = phase.pop("answers")
+        data["history"].append(dict(phase=args.phase, by=args.by.strip(), at=now,
+                                    superseded=data["approvals"][first:], answers=previous))
+        del data["approvals"][first:]
+        return
+    baseline = Baseline.load(root)
+    require(index < len(PHASES), "closed baseline")
+    phase = data["phases"][index]
+    enabled = data.get("interview_version")
+    if args.action == "approve":
+        require(args.by.strip(), "named reviewer required")
+        require(args.phase == phase["id"], "approve only current phase")
+        event = dict(phase=args.phase, by=args.by.strip(), at=now)
+        if enabled:
+            event["interview_hash"] = seal(phase)
+        event["files"] = evidence(root, args.phase, set(baseline.criteria))
+        data["approvals"].append(event)
+        return
+    require(enabled, "legacy profile without interviews")
+    if args.action == "ask":
+        phase["interview"].append(dict(id=args.id, question=args.text,
+                                       artifacts=args.doc, after=args.after))
+    else:
+        text = args.text if args.text is not None else sys.stdin.read()
+        previous = record(phase, args.id, dict(state=args.state, text=text.strip(),
+                                               by=args.by.strip(), at=now))
+        if previous:
+            data["history"].append(dict(phase=phase["id"], changed=args.id,
+                                        at=now, by=args.by.strip(), replaced=previous))
+    view(phase)
+
+
+def _save(target, data, original):
+    validate_manifest(data)
+    with NamedTemporaryFile(mode="w", dir=target.parent, delete=False, encoding="utf-8") as stream:
+        json.dump(data, stream, indent=2, ensure_ascii=False, sort_keys=True)
+        stream.write("\n")
     try:
+        if original is not None:
+            require(target.read_bytes() == original, "manifest changed")
+        os.replace(stream.name, target)
+    finally:
+        Path(stream.name).unlink(missing_ok=True)
+
+
+def main(argv=None):
+    parser = _parser()
+    args = parser.parse_args(argv)
+    try:
+        root = args.root.resolve(strict=True)
         target = local(root, MANIFEST)
         if args.action == "init":
-            data = json.loads(args.profile.read_bytes())
+            profile = args.profile or os.environ.get("ADAPTIVE_ENGINEERING_PROFILE")
+            require(profile, "supply --profile or ADAPTIVE_ENGINEERING_PROFILE")
+            data = json.loads(Path(profile).read_bytes())
             require(isinstance(data, dict), "invalid profile")
-            data["approvals"] = []
-            data["history"] = []
+            data.update(approvals=[], history=[])
             validate_manifest(data)
+            for phase in data["phases"]:
+                require("answers" not in phase, "profile must not supply answers")
             target.parent.mkdir()
-        elif args.action != "status":
-            original = read(root, MANIFEST)
-            data = json.loads(original)
-            validate_manifest(data)
-            require(args.by.strip(), "named reviewer required")
-            event = dict(phase=args.phase, by=args.by.strip(),
-                         at=datetime.now(timezone.utc).isoformat())
-            if args.action == "approve":
-                baseline = Baseline.load(root)
-                require(baseline and baseline.revision == digest(original)
-                        and baseline.phase == args.phase, "approve only current phase")
-                event["files"] = evidence(root, args.phase, set(baseline.criteria))
-                data["approvals"].append(event)
-            else:
-                index = PHASES.index(args.phase)
-                require(index < len(data["approvals"]), "phase not approved")
-                event["superseded"] = data["approvals"][index:]
-                data["history"].append(event)
-                del data["approvals"][index:]
-        if args.action != "status":
-            with NamedTemporaryFile(mode="w", dir=target.parent, delete=False,
-                                    encoding="utf-8") as stream:
-                json.dump(data, stream, indent=2, ensure_ascii=False, sort_keys=True)
-                stream.write("\n")
+            _save(target, data, None)
+        elif args.action not in ("status", "interview"):
+            # Serialize operator edits on Linux. The manifest is replaced atomically.
+            import fcntl
+            fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
-                if args.action != "init":
-                    require(read(root, MANIFEST) == original, "manifest changed")
-                os.replace(stream.name, target)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                original = read(root, MANIFEST)
+                data = json.loads(original)
+                validate_manifest(data)
+                _edit(root, data, args)
+                _save(target, data, original)
             finally:
-                Path(stream.name).unlink(missing_ok=True)
+                os.close(fd)
         baseline = Baseline.load(root)
         require(baseline, "initialize a project first")
-        print(json.dumps(dict(phase=baseline.phase, revision=baseline.revision,
-                              next_step=baseline.instruction), ensure_ascii=False))
+        output = dict(phase=baseline.phase, revision=baseline.revision,
+                      next_step=baseline.instruction, total=baseline.interview_total,
+                      resolved=baseline.interview_resolved)
+        if args.action == "interview":
+            require(baseline.interview_total, "no active interview in this profile")
+            raw = read(root, MANIFEST)
+            require(baseline.revision == digest(raw), "manifest changed")
+            output.update(view(json.loads(raw)["phases"][PHASES.index(baseline.phase)]))
+        print(json.dumps(output, ensure_ascii=False))
         return 0
     except (ValueError, OSError, RuntimeError) as exc:
         parser.error(str(exc))
