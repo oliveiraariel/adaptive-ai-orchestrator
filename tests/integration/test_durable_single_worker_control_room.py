@@ -189,7 +189,7 @@ def test_durable_single_worker_cli_checkpoint_and_control_room_projection(
         assert sessions[0]["work_unit_count"] == 1
         card = next(
             item
-            for item in snapshot["events"]
+            for item in snapshot["session_cards"]
             if item.get("orchestration_id") == "durable-single-worker-e2e"
             and item.get("work_unit_id") == "implement"
         )
