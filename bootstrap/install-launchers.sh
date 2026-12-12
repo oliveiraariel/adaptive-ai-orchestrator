@@ -87,6 +87,15 @@ ensure_launcher_path
 write_wrapper adaptive-openclaw-setup "$SCRIPT_DIR/setup.sh"
 write_wrapper adaptive-openclaw-update "$SCRIPT_DIR/update.sh"
 
+# Expose the same project-local CLI used by the installed scheduler.
+ENGINEERING_WRAPPER="$BIN_DIR/adaptive-engineering"
+{
+  echo '#!/usr/bin/env bash'
+  printf 'export ADAPTIVE_ENGINEERING_PROFILE=%q\n' "$STACK_ROOT/ariel-agent-skills/documentation-governance/references/full-system-v1.json"
+  printf 'exec %q "$@"\n' "$ADAPTIVE_REPO_ROOT/.venv/bin/adaptive-engineering"
+} > "$ENGINEERING_WRAPPER"
+chmod 755 "$ENGINEERING_WRAPPER"
+
 VERIFY_WRAPPER="$BIN_DIR/adaptive-openclaw-verify"
 {
   echo '#!/usr/bin/env bash'

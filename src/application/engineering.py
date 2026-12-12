@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from application.phase_interview import seal, validate_questions, view
 from domain.project_execution_plan import PlannedWorkUnit
 from domain.release_delivery import release_delivery_work_unit_ids, validate_release_delivery
 
@@ -63,11 +64,17 @@ def check_fields(row, fields: tuple[str, ...]) -> None:
 def validate_manifest(data: dict) -> None:
     require(isinstance(data, dict) and data.get("profile") == "full-system/v1",
             "unsupported profile")
+    if "interview_version" in data:
+        require(data["interview_version"] == 1, "unsupported interview version")
     phases = data.get("phases")
     require(isinstance(phases, list) and len(phases) == len(PHASES), "invalid phases")
     for phase, key in zip(phases, PHASES):
         check_fields(phase, ("id", "title", "exit", "deliverable", "question"))
         require(phase["id"] == key, "unexpected phase order")
+        if data.get("interview_version"):
+            validate_questions(phase)
+        else:
+            require("interview" not in phase, "missing interview version")
     approvals = data.get("approvals")
     require(isinstance(approvals, list) and len(approvals) <= len(PHASES),
             "invalid approvals")
@@ -135,6 +142,13 @@ class Baseline:
     phase: str
     criteria: frozenset[str]
     instruction: str
+    interview_total: int = 0
+    interview_resolved: int = 0
+
+    def telemetry(self) -> dict:
+        return dict(engineering_phase=self.phase,
+                    interview_total=self.interview_total,
+                    interview_resolved=self.interview_resolved)
 
     @classmethod
     def load(cls, root: Path | None) -> Baseline | None:
@@ -151,30 +165,42 @@ class Baseline:
         for phase, item in zip(PHASES, data["approvals"]):
             check_fields(item, ("phase", "by", "at"))
             require(item["phase"] == phase, f"missing approval for {phase}")
+            if data.get("interview_version"):
+                require(item.get("interview_hash") == seal(data["phases"][PHASES.index(phase)]),
+                        f"approved interview changed at {phase}")
             require(item.get("files") == evidence(root, phase, criteria),
                     f"approved evidence changed at {phase}, reopen it")
         index = len(data["approvals"])
         current = data["phases"][index] if index < len(PHASES) else None
         phase = current["id"] if current else "DONE"
-        instruction = f"full-system/v1 phase {phase}. Never modify .engineering or approve phases. "
+        instruction = f"full-system/v1 phase {phase}. Nunca altere .engineering nem aprove etapas. "
+        total = resolved = 0
         if current:
-            instruction += (f"{current['title']}. {current['deliverable']} Exit: {current['exit']}. "
-                            f"Write phase notes only in {DOCS}{phase}.md. ")
+            instruction += (f"{current['title']}. {current['deliverable']} Saída: {current['exit']} "
+                            f"Ata da fase em {DOCS}{phase}.md. ")
+            if data.get("interview_version"):
+                status = view(current)
+                total, resolved = status["total"], status["resolved"]
+                instruction += "Consulte adaptive-engineering interview na raiz do produto. "
+                if not status["ready"]:
+                    ids = ", ".join(q["id"] for q in status["available"])
+                    instruction += (f"Use grilling para resolver {ids}. Somente leitura e ata "
+                                    "até fechar a entrevista. Não simule aprovação. ")
         if phase == "P":
-            instruction += "List each ID DOC-01 through DOC-20 with applicability, source and owner. "
-        if phase in ("10", "11", "12", "13", "14"):
-            instruction += "Additional permitted paths: " + ", ".join(WRITE_PREFIXES[phase]) + ". "
+            instruction += "Liste DOC-01 a DOC-20 com aplicabilidade, fonte e responsável. "
+        if phase in WRITE_PREFIXES and total == resolved:
+            instruction += "Caminhos adicionais: " + ", ".join(WRITE_PREFIXES[phase]) + ". "
             if phase == "12":
-                instruction += f"Record verification in {RESULTS}. "
+                instruction += f"Registre a verificação em {RESULTS}. "
             if phase == "13":
                 instruction += "Use releases/delivery-manifest.json. "
-            instruction += ("Every writing unit must cite a criterion ID in inputs from "
-                            f"{TRACE}. Allowed: " + ", ".join(sorted(criteria)))
-        else:
-            instruction += "No production writes. Only current phase notes." if current else "Read only."
-            if phase == "03":
-                instruction += f" Also write {TRACE}."
-        return cls(root, digest(raw), phase, frozenset(criteria), instruction)
+            instruction += (f"Cada escrita deve citar em inputs um critério de {TRACE}: "
+                            + ", ".join(sorted(criteria)))
+        elif phase == "03" and total == resolved:
+            instruction += f"Registre os critérios em {TRACE}."
+        elif not current:
+            instruction += "Somente leitura."
+        return cls(root, digest(raw), phase, frozenset(criteria), instruction, total, resolved)
 
     def check(self, spec: PlannedWorkUnit, constraints=()) -> None:
         require(self == self.load(self.root), "baseline changed, start a fresh run")
@@ -182,11 +208,16 @@ class Baseline:
                 "external actions require separate authorization")
         if release_delivery_work_unit_ids(work_units=(spec,), constraints=constraints):
             require(self.phase == "13", "delivery requires phase 13")
+            require(self.interview_resolved == self.interview_total, "pending interview")
         if not spec.write_paths:
             return
         require(self.phase != "DONE", "closed baseline")
         require("filesystem.write" in spec.requested_side_effects, "undeclared write effect")
-        if self.phase in ("10", "11", "12", "13", "14"):
+        if self.interview_resolved != self.interview_total:
+            require(spec.write_paths == (DOCS + self.phase + ".md",), "pending interview")
+            local(self.root, spec.write_paths[0])
+            return
+        if self.phase in WRITE_PREFIXES:
             require(self.criteria.intersection(spec.inputs), "missing approved criterion in inputs")
         allowed = {DOCS + self.phase + ".md"}
         if self.phase == "03":

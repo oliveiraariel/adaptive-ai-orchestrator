@@ -98,6 +98,20 @@ check "Adaptive Git repository" test -d "$ADAPTIVE_DIR/.git"
 check "Ariel Agent Skills Git repository" test -d "$SKILLS_DIR/.git"
 check "Adaptive virtualenv" test -x "$VENV_PYTHON"
 
+check_interview() (
+  local project cli
+  cli="$ADAPTIVE_DIR/.venv/bin/adaptive-engineering"
+  project="$(mktemp -d)" || return 1
+  trap 'rm -rf -- "$project"' EXIT
+  "$cli" --root "$project" init --profile "$TEST_FULL_SYSTEM_PROFILE" >/dev/null || return 1
+  "$cli" --root "$project" interview | "$VENV_PYTHON" -c '
+import json,sys
+data=json.load(sys.stdin)
+sys.exit(0 if data["phase"]=="V" and not data["ready"] and data["available"][0]["id"]=="Q-V-1" else 1)'
+)
+export TEST_FULL_SYSTEM_PROFILE="$SKILLS_DIR/documentation-governance/references/full-system-v1.json"
+check "Engineering interview in disposable project" check_interview
+
 if [[ "$RUN_TESTS" == "1" && -x "$VENV_PYTHON" ]]; then
   if (cd "$ADAPTIVE_DIR" && "$VENV_PYTHON" -m pytest -q); then
     ok "Adaptive pytest suite"

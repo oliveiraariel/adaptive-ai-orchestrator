@@ -1,12 +1,14 @@
 # Engenharia de um sistema desde a primeira conversa
 
-O perfil opcional full-system/v1 usa o catálogo do [Ariel Agent Skills](https://github.com/oliveiraariel/ariel-agent-skills/tree/3edcc86e935689430849ee2b9e2f2173b0bb32d3/documentation-governance/references). A equipe define o produto. O Adaptive restringe as tarefas declaradas ao recorte aprovado. Mantenha a cópia do manifesto junto ao produto no Git.
+O perfil opcional full-system/v1 usa o catálogo do [Ariel Agent Skills](https://github.com/oliveiraariel/ariel-agent-skills/tree/main/documentation-governance/references). A equipe define o produto. O Adaptive restringe as tarefas declaradas ao recorte aprovado. Mantenha a cópia do manifesto junto ao produto no Git.
 
 ## Início no OpenClaw
 
 > Quero começar um sistema do zero. Use engineering-lifecycle e documentation-governance. Descubra o público, o problema e um exemplo de sucesso. Apresente a visão preliminar, restrições e dúvidas. Não escolha a tecnologia nem implemente ainda. Aguarde a decisão do responsável para registrar a visão e habilitar o perfil.
 
-Instale a revisão do Adaptive com o novo comando no ambiente Python usado pelo operador. A partir da raiz do produto, use uma cópia confiável das skills. Os repositórios abaixo são irmãos apenas neste exemplo.
+Em uma instalação existente do bootstrap, termine as execuções ativas e confira se os dois repositórios estão limpos em main. Use `adaptive-openclaw-update --skip-openclaw --skip-e2e` para atualizar o par, sem trocar a versão do OpenClaw nem disparar o piloto com modelo real. Confira o resultado do verificador e a disponibilidade das skills no agente escolhido. Abra uma sessão nova. O launcher instalado resolve o catálogo automaticamente com `adaptive-engineering init` na pasta do novo produto.
+
+Para uma instalação manual, instale a revisão do Adaptive com o novo comando no ambiente Python usado pelo operador. A partir da raiz do produto, use uma cópia confiável das skills. Os repositórios abaixo são irmãos apenas neste exemplo.
 
 ```sh
 adaptive-engineering init --profile ../ariel-agent-skills/documentation-governance/references/full-system-v1.json
@@ -14,6 +16,18 @@ adaptive-engineering status
 ```
 
 Use a mesma raiz em adaptive-orchestrator orchestrate --project-root. O comando de inicialização reserva .engineering e recusa sobrescrever uma pasta existente. Não há mudança automática de projetos legados. Uma pasta reservada sem manifesto válido interrompe o planejamento. O perfil v1 destina-se a um projeto novo com a estrutura abaixo. Confira a compatibilidade antes de adotá-lo.
+
+## Entrevista e continuidade
+
+Na raiz do produto, execute `adaptive-engineering interview`. A primeira pergunta de visão é Q-V-1. Consulte [o roteiro da entrevista](https://github.com/oliveiraariel/ariel-agent-skills/blob/main/documentation-governance/references/phase-interview.md). Use grilling e grill-me para investigar lacunas, grill-with-docs para registrar decisões autorizadas. Exemplo fictício de uma resposta e uma pergunta adicional que depende dela.
+
+```sh
+adaptive-engineering answer --id Q-V-1 --state answered --by "Revisor" --text "Reduzir o tempo de cadastro dos atendentes de dez para três minutos."
+adaptive-engineering ask --id Q-V-4 --doc DOC-01 --after Q-V-1 --text "Quem mede o tempo e em que amostra?"
+adaptive-engineering interview
+```
+
+Confira available, waiting e blocked. Registre propostas como proposed e impasses como blocked. Só answered e na com justificativa liberam dependências. Alterar uma resposta invalida as respostas dependentes e preserva o histórico. Registre a fonte e o motivo, sem segredos. As respostas ficam no manifesto. O evento de início leva apenas fase e contadores da entrevista, que representam aquele instante. Para dados atuais consulte a CLI. Projetos antigos sem interview_version mantêm o fluxo anterior.
 
 ## Operação pelo responsável
 

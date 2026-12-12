@@ -31,7 +31,18 @@ def root(tmp_path):
     return tmp_path
 
 
+def resolve_questions(root):
+    data = json.loads((root / MANIFEST).read_text())
+    if data.get("interview_version"):
+        phase = data["phases"][len(data["approvals"])]
+        for row in phase["interview"]:
+            if row["id"] not in phase.get("answers", {}):
+                invoke(root, "answer", "--id", row["id"], "--by", "test owner",
+                       "--state", "answered", "--text", "fixture answer")
+
+
 def approve(root, phase):
+    resolve_questions(root)
     note = "owner review"
     if phase == "P":
         note += "\n" + "\n".join(f"DOC-{i:02} | pilot | owner" for i in range(1, 21))
@@ -46,6 +57,7 @@ def advance(root, until):
                 dict(rule="RN", requirement="RF", scenario="UC", criterion="CA", expected="ok")
             ]))
         approve(root, phase)
+    resolve_questions(root)
 
 
 def unit(path="src/main.py", **kwargs):
@@ -61,6 +73,7 @@ def test_approvals_require_sequence_owner_and_evidence(root):
     with pytest.raises(SystemExit):
         invoke(root, "init", "--profile", str(root / "profile.json"))
     assert Baseline.load(root).phase == "P"
+    resolve_questions(root)
     (root / "docs/engineering/P.md").write_text("incomplete inventory")
     with pytest.raises(SystemExit):
         invoke(root, "approve", "--phase", "P", "--by", "Owner")
@@ -95,6 +108,7 @@ def test_verification_fails_closed(root):
             approve(root, "12")
     (folder / "results.json").write_text(json.dumps([row]))
     approve(root, "12")
+    resolve_questions(root)
     Baseline.load(root).check(unit("dist/product.zip", inputs=("CA",), release_delivery=True))
     (folder / "run.txt").write_text("different")
     with pytest.raises(ValueError, match="changed"):
@@ -249,4 +263,99 @@ def test_plan_only_checks_proposed_paths(root, monkeypatch, capsys):
                      "--skill-registry", str(registry), "--project-root", str(root)])
     assert code != 0
     captured = capsys.readouterr()
-    assert "outside phase V" in captured.out + captured.err
+    assert "outside phase V" in captured.out + captured.err or "pending interview" in captured.out + captured.err
+
+
+@pytest.fixture
+def interviewed(tmp_path):
+    profile = tmp_path / "profile.json"
+    phases = []
+    for phase in PHASES:
+        first = f"Q-{phase}-1"
+        phases.append(dict(id=phase, title=phase, question="Why?", exit="review",
+                           deliverable="note", artifacts=["DOC-01"], interview=[
+                               dict(id=first, question="why?", artifacts=["DOC-01"], after=[]),
+                               dict(id=f"Q-{phase}-2", question="who?", artifacts=["DOC-01"], after=[first]),
+                           ]))
+    profile.write_text(json.dumps(dict(profile="full-system/v1", interview_version=1, phases=phases)))
+    invoke(tmp_path, "init", "--profile", str(profile))
+    (tmp_path / "docs/engineering").mkdir(parents=True)
+    return tmp_path
+
+
+def respond(root, key, state="answered", text="a decision"):
+    invoke(root, "answer", "--id", key, "--by", "owner", "--state", state, "--text", text)
+
+
+def test_branching_recalculates_frontier_and_preserves_history(interviewed, capsys):
+    root = interviewed
+    capsys.readouterr()
+    invoke(root, "interview")
+    state = json.loads(capsys.readouterr().out)
+    assert state["waiting"] == ["Q-V-2"] and not state["ready"]
+    with pytest.raises(SystemExit):
+        respond(root, "Q-V-2")
+    respond(root, "Q-V-1", "proposed")
+    with pytest.raises(SystemExit):
+        respond(root, "Q-V-2")
+    respond(root, "Q-V-1")
+    respond(root, "Q-V-2", "na", "No external actor in this scenario")
+    invoke(root, "ask", "--id", "Q-V-3", "--after", "Q-V-2", "--doc", "DOC-01",
+           "--text", "What if a second actor arrives?")
+    respond(root, "Q-V-3", "blocked", "Needs owner review")
+    (root / "docs/engineering/V.md").write_text("note")
+    with pytest.raises(SystemExit):
+        invoke(root, "approve", "--by", "Owner", "--phase", "V")
+    respond(root, "Q-V-3")
+    assert Baseline.load(root).interview_resolved == 3
+    respond(root, "Q-V-1", text="correction")
+    assert Baseline.load(root).interview_resolved == 1
+    data = json.loads((root / MANIFEST).read_text())
+    assert set(data["history"][-1]["replaced"]) == {"Q-V-1", "Q-V-2", "Q-V-3"}
+    approve(root, "V")
+    invoke(root, "reopen", "--by", "owner", "--phase", "V")
+    assert Baseline.load(root).interview_resolved == 0
+
+
+def test_reject_invalid_question_without_changing_state(interviewed):
+    before = Baseline.load(interviewed)
+    for key, dep, doc in [("Q-V-1", "Q-V-1", "DOC-01"), ("Q-V-3", "Q-V-3", "DOC-01"),
+                          ("Q-V-4", "Q-V-1", "DOC-20"), ("Q-P-4", "Q-V-1", "DOC-01")]:
+        with pytest.raises(SystemExit):
+            invoke(interviewed, "ask", "--id", key, "--after", dep, "--doc", doc, "--text", "why?")
+    assert Baseline.load(interviewed) == before
+
+
+def test_open_decision_blocks_code_but_permits_notes(interviewed):
+    advance(interviewed, "10")
+    respond(interviewed, "Q-10-2", "blocked")
+    b = Baseline.load(interviewed)
+    with pytest.raises(ValueError, match="pending interview"):
+        b.check(unit(inputs=("CA",)))
+    b.check(unit("docs/engineering/10.md"))
+    respond(interviewed, "Q-10-2")
+    Baseline.load(interviewed).check(unit(inputs=("CA",)))
+
+
+def test_approved_answers_cannot_silently_change(interviewed):
+    approve(interviewed, "V")
+    path = interviewed / MANIFEST
+    data = json.loads(path.read_text())
+    data["phases"][0]["answers"]["Q-V-1"]["text"] = "replacement"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="approved interview changed"):
+        Baseline.load(interviewed)
+
+
+def test_session_snapshot_reports_counts_without_answer_text(interviewed):
+    from application.observability import JsonlObservabilitySink
+    respond(interviewed, "Q-V-1", text="sensitive example")
+    log = interviewed / "events.jsonl"
+    scheduler(interviewed, Probe(lambda: None)).execute(
+        request(PlannedWorkUnit(id="R", objective="read")),
+        observability=JsonlObservabilitySink(log),
+    )
+    lines = log.read_text()
+    assert "sensitive example" not in lines
+    event = next(e for e in map(json.loads, lines.splitlines()) if e["event_type"] == "orchestration_started")
+    assert (event["engineering_phase"], event["interview_resolved"], event["interview_total"]) == ("V", 1, 2)
