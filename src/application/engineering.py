@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from application import project_progress as progress
 from application.phase_interview import seal, validate_questions, view
 from domain.project_execution_plan import PlannedWorkUnit
 from domain.release_delivery import release_delivery_work_unit_ids, validate_release_delivery
@@ -75,6 +76,10 @@ def validate_manifest(data: dict) -> None:
             validate_questions(phase)
         else:
             require("interview" not in phase, "missing interview version")
+    try:
+        progress.validate(data)
+    except (TypeError, AttributeError, KeyError, IndexError) as exc:
+        raise ValueError("invalid progress ledger") from exc
     approvals = data.get("approvals")
     require(isinstance(approvals, list) and len(approvals) <= len(PHASES),
             "invalid approvals")
@@ -145,8 +150,11 @@ class Baseline:
     interview_total: int = 0
     interview_resolved: int = 0
 
+    project_id: str = ""
+    activity_ids: tuple = ()
+
     def telemetry(self) -> dict:
-        return dict(engineering_phase=self.phase,
+        return dict(engineering_phase=self.phase, **({"project_id": self.project_id} if self.project_id else {}),
                     interview_total=self.interview_total,
                     interview_resolved=self.interview_resolved)
 
@@ -161,6 +169,7 @@ class Baseline:
         raw = read(root, MANIFEST)
         data = json.loads(raw)
         validate_manifest(data)
+        progress.check_files(root, data)
         criteria: set[str] = set()
         for phase, item in zip(PHASES, data["approvals"]):
             check_fields(item, ("phase", "by", "at"))
@@ -200,7 +209,12 @@ class Baseline:
             instruction += f"Registre os critérios em {TRACE}."
         elif not current:
             instruction += "Somente leitura."
-        return cls(root, digest(raw), phase, frozenset(criteria), instruction, total, resolved)
+        project = data.get("project", {})
+        ids = tuple(t["id"] for t in project.get("plan", {}).get(phase, [])[:-1])
+        if ids:
+            instruction += " Inclua em inputs o ID aplicável entre " + ", ".join(ids) + "."
+        return cls(root, digest(raw), phase, frozenset(criteria), instruction, total, resolved,
+                   project.get("id", ""), ids)
 
     def check(self, spec: PlannedWorkUnit, constraints=()) -> None:
         require(self == self.load(self.root), "baseline changed, start a fresh run")

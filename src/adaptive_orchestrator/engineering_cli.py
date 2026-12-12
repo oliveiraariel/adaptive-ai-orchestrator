@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from application import project_progress as progress
 from application.engineering import (
     Baseline, MANIFEST, PHASES, digest, evidence, local, read, require, validate_manifest,
 )
@@ -34,6 +35,7 @@ def _parser():
     answer.add_argument("--by", required=True)
     answer.add_argument("--state", choices=STATES, required=True)
     answer.add_argument("--text", help="Omit to read the answer from stdin")
+    progress.options(commands)
     return parser
 
 
@@ -50,15 +52,39 @@ def _edit(root, data, args):
                 previous[phase["id"]] = phase.pop("answers")
         data["history"].append(dict(phase=args.phase, by=args.by.strip(), at=now,
                                     superseded=data["approvals"][first:], answers=previous))
+        progress.invalidate(data, PHASES[first:])
         del data["approvals"][first:]
+        return
+    if args.action == "migrate":
+        require("project" not in data and args.by.strip(), "existing plan or missing reviewer")
+        Baseline.load(root)
+        path = args.profile or os.environ.get("ADAPTIVE_ENGINEERING_PROFILE")
+        require(path, "supply --profile")
+        template = json.loads(Path(path).read_bytes())
+        for old, new in zip(data["phases"], template["phases"], strict=True):
+            require(old["id"] == new["id"], "phase mismatch")
+            old.update(activities=new["activities"], points=new["points"])
+        data["progress_version"] = 1
+        progress.initialize(data, root)
+        return
+    if args.action == "activity" and args.state == "reopened":
+        require(index < len(PHASES), "closed baseline")
+        progress.change(root, data, args, Baseline(root, "", PHASES[index], frozenset(), ""))
         return
     baseline = Baseline.load(root)
     require(index < len(PHASES), "closed baseline")
     phase = data["phases"][index]
+    if args.action in ("activity", "scope"):
+        return progress.change(root, data, args, baseline)
     enabled = data.get("interview_version")
     if args.action == "approve":
         require(args.by.strip(), "named reviewer required")
         require(args.phase == phase["id"], "approve only current phase")
+        plan = data.get("project")
+        if plan:
+            for task in plan["plan"][args.phase]:
+                decision = plan["decisions"].get(task["id"])
+                require(not decision or decision["state"] in progress.CLOSED, "pending activity " + task["id"])
         event = dict(phase=args.phase, by=args.by.strip(), at=now)
         if enabled:
             event["interview_hash"] = seal(phase)
@@ -76,6 +102,7 @@ def _edit(root, data, args):
         if previous:
             data["history"].append(dict(phase=phase["id"], changed=args.id,
                                         at=now, by=args.by.strip(), replaced=previous))
+    progress.invalidate(data, [phase["id"]])
     view(phase)
 
 
@@ -84,10 +111,17 @@ def _save(target, data, original):
     with NamedTemporaryFile(mode="w", dir=target.parent, delete=False, encoding="utf-8") as stream:
         json.dump(data, stream, indent=2, ensure_ascii=False, sort_keys=True)
         stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
     try:
         if original is not None:
             require(target.read_bytes() == original, "manifest changed")
         os.replace(stream.name, target)
+        directory = os.open(target.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     finally:
         Path(stream.name).unlink(missing_ok=True)
 
@@ -104,6 +138,10 @@ def main(argv=None):
             data = json.loads(Path(profile).read_bytes())
             require(isinstance(data, dict), "invalid profile")
             data.update(approvals=[], history=[])
+            data.pop("project", None)
+            if "progress_version" in data:
+                progress.initialize(data, root)
+                progress.log(data, args)
             validate_manifest(data)
             for phase in data["phases"]:
                 require("answers" not in phase, "profile must not supply answers")
@@ -118,7 +156,9 @@ def main(argv=None):
                 original = read(root, MANIFEST)
                 data = json.loads(original)
                 validate_manifest(data)
+                before = (PHASES + ("DONE",))[len(data["approvals"])]
                 _edit(root, data, args)
+                progress.log(data, args, before)
                 _save(target, data, original)
             finally:
                 os.close(fd)
@@ -134,7 +174,7 @@ def main(argv=None):
             output.update(view(json.loads(raw)["phases"][PHASES.index(baseline.phase)]))
         print(json.dumps(output, ensure_ascii=False))
         return 0
-    except (ValueError, OSError, RuntimeError) as exc:
+    except (IndexError, KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
         parser.error(str(exc))
 
 

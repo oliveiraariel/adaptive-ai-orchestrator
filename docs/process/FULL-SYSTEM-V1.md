@@ -84,3 +84,5 @@ TEST_FULL_SYSTEM_PROFILE="$PWD/../ariel-agent-skills/documentation-governance/re
 ```
 
 A suíte usa um runtime simulado e um ZIP temporário. Para homologar no ambiente instalado, rode uma descoberta sem código, tente uma gravação antecipada e confira o bloqueio em project-status. Depois acompanhe uma fatia com critério, teste, retomada e entrega. Confira os arquivos locais, as sessões reais e o pacote. Nenhuma validação automatizada substitui esse piloto instalado.
+
+Para portfólio, automação Git, pesos e recuperação consulte [Projetos](PROJECTS.md).
