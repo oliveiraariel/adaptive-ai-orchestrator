@@ -9,6 +9,7 @@ import time
 from typing import Callable, Sequence
 from uuid import uuid4
 
+from application import equilibrio as eq
 from application.agent_runtime import AgentRuntimeResult, AgentRuntimeStatus
 from application.engineering import Baseline
 from application.governed_takeover import GovernedTakeoverStore
@@ -180,6 +181,14 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
             raise ProjectOrchestrationError("Engineering baseline changed. Review and start a fresh run.")
         if baseline and baseline.instruction not in request.context:
             request = replace(request, context=(*request.context, baseline.instruction))
+        balanced = (request.execution_profile_snapshot or {}).get("name") == "equilibrio"
+        if balanced:
+            if getattr(self._checkpoint_store, "project_root", None) is None:
+                raise ProjectOrchestrationError("Equilibrio requires a persistent project store")
+            if not request.planner_agent or request.planner_agent == request.agent:
+                raise ProjectOrchestrationError("Equilibrio requires distinct owner and worker")
+            request = replace(request, max_concurrency=min(3, request.max_concurrency),
+                              worker_stall_overflow_slots=0)
         planning_request = ProjectPlanningRequest(
             objective=request.objective,
             scope=request.scope,
@@ -214,12 +223,15 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
             mode="project",
         )
         plan = request.plan or self._planner.plan(planning_request)
-        if len(plan.work_units) > request.max_work_units:
+        delivery_count = sum(1 for unit in plan.work_units if not balanced or unit.id != eq.REVIEW)
+        if delivery_count > request.max_work_units:
             raise ProjectOrchestrationError(
-                f"Plan contains {len(plan.work_units)} Work Units; "
+                f"Plan contains {delivery_count} Work Units; "
                 f"limit is {request.max_work_units}."
             )
 
+        if balanced:
+            plan = eq.with_review(plan)
         specs = {spec.id: spec for spec in plan.work_units}
         release_unit_ids = release_delivery_work_unit_ids(
             work_units=plan.work_units, constraints=request.constraints
@@ -405,8 +417,18 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                 or not request.planner_agent
                 or request.planner_agent == request.agent
                 or work_units[work_unit_id].state is not WorkUnitState.RECOVERY_REQUIRED
-                or takeovers.current(orchestration_id, work_unit_id) is not None
+                or (balanced and work_unit_id == eq.REVIEW)
             ):
+                return
+            previous = takeovers.current(orchestration_id, work_unit_id)
+            if previous and not (balanced and eq.specialist(previous)):
+                return
+            if balanced and not previous:
+                takeovers.request(
+                    orchestration_id=orchestration_id, work_unit_id=work_unit_id,
+                    mode="replacement", actor=eq.SPECIALIST,
+                    reason="One specialist attempt after worker exhaustion.",
+                )
                 return
             takeovers.request(
                 orchestration_id=orchestration_id,
@@ -416,6 +438,13 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                 actor="adaptive-autonomous-recovery-policy",
                 reason="Bounded worker strategy exhausted; owner continuation is permitted.",
             )
+        def attempt_limit(uid):
+            if balanced and takeovers is not None:
+                intent = takeovers.current(orchestration_id, uid)
+                if eq.specialist(intent) or (intent and intent["mode"] == "direct"):
+                    return 1
+            return request.max_attempts_per_work_unit
+
         def persist(*, terminal: bool = False) -> None:
             self._save_checkpoint(
                 orchestration_id=orchestration_id,
@@ -789,6 +818,10 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                                 detail="Work Unit not found in active graph",
                             )
                             continue
+                        if balanced and work_unit_id == eq.REVIEW:
+                            takeovers.transition(orchestration_id, intent["id"], state="FAILED",
+                                                 detail="Final review must remain independent")
+                            continue
                         wu = work_units[work_unit_id]
                         if intent.get("state") == "REQUESTED":
                             takeovers.transition(
@@ -897,7 +930,8 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                         attempts[work_unit_id] = 0
                         strategy_generations[work_unit_id] += 1
                         revision_feedback[work_unit_id] = (
-                            "GOVERNED TAKEOVER AUTHORIZED by " + str(intent["actor"])
+                            (revision_feedback.get(work_unit_id, "")[-2000:] + "\n" if balanced else "")
+                            + "GOVERNED TAKEOVER AUTHORIZED by " + str(intent["actor"])
                             + ": " + str(intent["reason"])
                             + ". Preserve accepted results and existing workspace. "
                             + (
@@ -1332,6 +1366,12 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                                 request=request,
                                 planner_feedback=replan_feedback,
                             )
+                            if balanced:
+                                for uid in new_ids:
+                                    edge = PlannedDependency(uid, eq.REVIEW)
+                                    if edge not in plan.dependencies:
+                                        dependencies.append(self._instantiate_dependency(edge))
+                                        plan = replace(plan, dependencies=(*plan.dependencies, edge))
                             candidate_edges = {
                                 (
                                     dependency.source_id,
@@ -1529,6 +1569,9 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                     break
 
                 ready_ids = self._ready_ids(unfinished, dependencies)
+                if balanced and any(uid != eq.REVIEW and unit.state is not WorkUnitState.COMPLETED
+                                    for uid, unit in work_units.items()):
+                    ready_ids = [uid for uid in ready_ids if uid != eq.REVIEW]
                 human_ready = [
                     work_unit_id
                     for work_unit_id in ready_ids
@@ -1621,6 +1664,18 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                     and dispatch_generation
                     < self._effective_wave_budget(request, len(work_units))
                 ):
+                    if balanced and takeovers is not None:
+                        def recovering(uid):
+                            return eq.specialist(takeovers.current(orchestration_id, uid))
+                        busy = any(recovering(uid) for uid in active_by_id)
+                        allowed = []
+                        for uid in ready_ids:
+                            if recovering(uid):
+                                if busy:
+                                    continue
+                                busy = True
+                            allowed.append(uid)
+                        ready_ids = allowed
                     selected_ids, conflict_deferred_ids = self._select_continuous_frontier(
                         ready_ids=ready_ids,
                         specs=specs,
@@ -1670,6 +1725,10 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                                 takeover = takeovers.current(
                                     orchestration_id, assignment.work_unit.id.value
                                 )
+                                if balanced:
+                                    direct = bool(takeover and takeover["mode"] == "direct"
+                                                  and takeover["state"] == "APPLIED")
+                                    assignment = eq.assign_role(assignment, eq.specialist(takeover), direct)
                                 if (
                                     direct_profile
                                     or (
@@ -1767,7 +1826,7 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                                 skill_sets=skill_sets,
                                 attempts=attempts,
                                 records=records,
-                                max_attempts=request.max_attempts_per_work_unit,
+                                max_attempts=attempt_limit(outcome.work_unit_id),
                             )
 
                         max_parallelism_observed = max(
@@ -1812,7 +1871,7 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                                 strategy_generations=strategy_generations,
                                 records=records,
                                 revision_feedback=revision_feedback,
-                                max_attempts=request.max_attempts_per_work_unit,
+                                max_attempts=attempt_limit(work_unit_id),
                                 max_strategies=request.max_strategies_per_work_unit,
                             )
                             if (
@@ -1864,6 +1923,11 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                             self._claims.release(outcome.claim)
                             persist()
                             continue
+                        if balanced and work_unit_id == eq.REVIEW:
+                            lines = self._extract_output(runtime_result.raw_result).splitlines()
+                            if [line for line in lines if line.startswith("ADAPTIVE_FINAL_REVIEW:")] != [eq.APPROVAL]:
+                                runtime_result = replace(runtime_result, execution=replace(
+                                    runtime_result.execution, status=AgentRuntimeStatus.FAILED))
                         record, replan_signal = self._finalize_result(
                             outcome=outcome,
                             runtime_result=runtime_result,
@@ -1874,19 +1938,19 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                             dependencies=dependencies,
                             orchestration_id=orchestration_id,
                             attempts=attempts[work_unit_id],
-                            max_attempts=request.max_attempts_per_work_unit,
+                            max_attempts=attempt_limit(work_unit_id),
                             enforce_attempt_circuit_breaker=False,
                             pragmatic_low_criticality_acceptance=(
-                                request.pragmatic_low_criticality_acceptance
+                                not balanced and request.pragmatic_low_criticality_acceptance
                                 and not request.execution_policy.require_independent_review
                             ),
                             practical_test_acceptance=(
-                                self._practical_test_acceptance_enabled(
+                                not balanced and self._practical_test_acceptance_enabled(
                                     request, specs[work_unit_id]
                                 )
                             ),
                             local_delivery_acceptance=(
-                                request.acceptance_mode
+                                not balanced and request.acceptance_mode
                                 is AcceptanceMode.LOCAL_DELIVERY
                             ),
                             requires_release_delivery=work_unit_id in release_unit_ids,
@@ -1930,7 +1994,7 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                                 attempts=attempts,
                                 strategy_generations=strategy_generations,
                                 work_unit_id=work_unit_id,
-                                max_attempts=request.max_attempts_per_work_unit,
+                                max_attempts=attempt_limit(work_unit_id),
                                 max_strategies=request.max_strategies_per_work_unit,
                             )
                         if recovery_signal:

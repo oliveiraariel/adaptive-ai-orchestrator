@@ -1,5 +1,7 @@
 # Adaptive AI Orchestrator — Português (Brasil)
 
+[Perfil Equilíbrio](docs/profiles/equilibrio.md) · Versão 0.5.0
+
 [English](README.md) | **Português (Brasil)**
 
 **Orquestração multiagente para planejar, executar, avaliar, recuperar e aprender durante projetos de aplicações de software.**

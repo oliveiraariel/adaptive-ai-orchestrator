@@ -63,6 +63,7 @@ class OpenClawAdapter(AgentRuntime):
         model_routing_policy: ModelRoutingPolicy | None = None,
         owner_agent: str | None = None,
         owner_model_routing_policy: ModelRoutingPolicy | None = None,
+        equilibrio: bool = False,
         audit_log: ModelRoutingAuditLog | None = None,
         observability: ObservabilitySink | None = None,
     ) -> None:
@@ -71,6 +72,7 @@ class OpenClawAdapter(AgentRuntime):
         self._routing_policy = model_routing_policy or ModelRoutingPolicy.from_env()
         self._owner_agent = owner_agent
         self._owner_policy = owner_model_routing_policy
+        self._equilibrio = equilibrio
         self._audit = audit_log or ModelRoutingAuditLog()
         self._observability = observability or NullObservabilitySink()
         self._routing_executions: dict[str, _RoutingExecutionState] = {}
@@ -86,6 +88,12 @@ class OpenClawAdapter(AgentRuntime):
             and configuration.agent == self._owner_agent
             else self._routing_policy
         )
+        if self._equilibrio:
+            from application.equilibrio import MEDIUM, MODEL
+            medium = (configuration.agent == self._owner_agent
+                      or MEDIUM in configuration.policy_constraints)
+            routing = replace(routing, pinned_model=MODEL, pinned_fallback_models=(),
+                              pinned_thinking="medium" if medium else "low")
         decision = routing.select(task)
         thinking_constraint = (
             f"adaptive-thinking-level:{decision.thinking}"
@@ -119,6 +127,7 @@ class OpenClawAdapter(AgentRuntime):
             thinking=decision.thinking,
             policy_constraints=(
                 *configuration.policy_constraints,
+                *(("adaptive-speed:standard",) if self._equilibrio else ()),
                 f"adaptive-model-tier:{decision.tier}",
                 f"adaptive-model-routing-reason:{decision.reason}",
                 thinking_constraint,

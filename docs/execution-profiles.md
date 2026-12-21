@@ -1,5 +1,7 @@
 # Perfis de execução do Adaptive (opt-in)
 
+[Equilíbrio 1.0](profiles/equilibrio.md) · GPT-6.3 Astra, três vagas, recuperação e revisão final.
+
 Sem uma preferência de operador configurada, o perfil de novas orquestrações
 continua sendo `original`, preservando instalações existentes. Uma preferência
 persistente pode definir outro perfil **como padrão de novas orquestrações**
