@@ -1,5 +1,7 @@
 # Adaptive AI Orchestrator
 
+[Equilíbrio profile](docs/profiles/equilibrio.md) · Version 0.5.0 · Three execution slots, specialist recovery and mandatory final review.
+
 [English](README.md) | [Português (Brasil)](README.pt-BR.md)
 
 **Multi-agent orchestration for planning, executing, evaluating, recovering, and learning across software application projects.**

@@ -174,3 +174,98 @@ def test_policy_can_choose_direct_owner_after_exhausted_worker(tmp_path, monkeyp
         "adaptive-autonomous-recovery-policy"
     )
     assert takeover.current("orch-policy", "wu-1")["state"] == "COMPLETED"
+
+
+def run_equilibrio(tmp_path, failures=0, approve=True, count=1):
+    from application.equilibrio import APPROVAL, REVIEW
+    from application.execution_profiles import get_profile
+
+    class Scripted(Runtime):
+        def retrieve_result(self, execution):
+            index = int(execution.external_id.split("-")[1])
+            if index <= failures:
+                raise RuntimeError("worker exhausted its attempts")
+            result = AgentRuntimeResult(
+                execution=replace(execution, status=AgentRuntimeStatus.COMPLETED),
+                raw_result={"output": "Inspected.\nADAPTIVE_WORK_STATUS: COMPLETE\n"
+                             "ADAPTIVE_BLOCKER_TYPE: NONE\nADAPTIVE_UNMET_CRITERIA: NONE"},
+            )
+            if approve and self.tasks[index-1].work_unit_id == REVIEW:
+                result.raw_result["output"] += "\n" + APPROVAL
+            return result
+
+    runtime = Scripted()
+    store = FileProjectOrchestrationCheckpointStore(project_root=tmp_path)
+    runner = RunContinuousProjectOrchestration(
+        runtime=runtime, claim_registry=InMemoryClaimRegistry(),
+        planner=Plan(), skill_profiles=(), checkpoint_store=store,
+    )
+    plan = ProjectExecutionPlan(summary="test", work_units=tuple(
+        PlannedWorkUnit(id=f"wu-{i}", objective="Inspect code") for i in range(count)))
+    result = runner.execute(ProjectOrchestrationRequest(
+        objective="Complete the planned review", orchestration_id="balanced",
+        agent="worker", planner_agent="coordinator", plan=plan,
+        max_concurrency=3, max_waves=16, max_replans=0,
+        max_attempts_per_work_unit=1, max_strategies_per_work_unit=1,
+        execution_profile_snapshot=get_profile("equilibrio").to_dict(),
+        recovery_loop_mode=RecoveryLoopMode.ENABLED, acceptance_mode=AcceptanceMode.STRICT,
+    ))
+    return result, runtime.tasks
+
+
+def test_equilibrio_specialist_then_direct_then_review(tmp_path):
+    result, tasks = run_equilibrio(tmp_path, failures=2)
+    assert [(t.configuration.agent, t.configuration.thinking) for t in tasks] == [
+        ("worker", "low"), ("worker", "medium"), ("coordinator", "medium"),
+        ("worker", "medium"),
+    ]
+    assert result.status is ProjectRunStatus.COMPLETED
+
+
+def test_equilibrio_no_implicit_approval(tmp_path):
+    result, tasks = run_equilibrio(tmp_path, failures=1, approve=False)
+    assert tasks[-1].work_unit_id == "adaptive-final-review"
+    assert result.status is not ProjectRunStatus.COMPLETED
+
+
+def test_equilibrio_three_slots_then_replenish(tmp_path):
+    result, tasks = run_equilibrio(tmp_path, count=10)
+    assert result.status is ProjectRunStatus.COMPLETED
+    assert len(tasks) == 11
+    assert tasks[-1].work_unit_id == "adaptive-final-review"
+    assert max(len(w.selected_work_unit_ids) for w in result.waves) == 3
+    assert all(t.configuration.thinking == "low" for t in tasks[:-1])
+
+
+def test_equilibrio_openclaw_dispatch(tmp_path, monkeypatch):
+    from application.execution_profiles import get_profile
+    from infrastructure.openclaw_adapter import OpenClawAdapter
+
+    monkeypatch.setenv("ADAPTIVE_OPENAI_OAUTH_PROFILE", "openai:oauth-test")
+    profile = get_profile("equilibrio")
+    assert profile.routing_policy("planner").pinned_thinking == "low"
+    assert (profile.max_concurrency, profile.worker_stall_overflow_slots) == (3, 0)
+    _, tasks = run_equilibrio(tmp_path, failures=2)
+    sent = []
+
+    class Client:
+        def submit(self, payload):
+            sent.append(payload["configuration"])
+            return str(len(sent))
+
+    adapter = OpenClawAdapter(Client(), equilibrio=True, owner_agent="coordinator",
+                              model_routing_policy=profile.routing_policy("worker"),
+                              audit_log=[])
+    for task in tasks:
+        adapter.submit(replace(task, configuration=replace(task.configuration, thinking="high")))
+    assert [c["thinking"] for c in sent] == ["low", "medium", "medium", "medium"]
+    for config in sent:
+        assert config["model"] == "openai/gpt-6.3-astra"
+        assert "adaptive-speed:standard" in config["policy_constraints"]
+        assert "adaptive-profile-quota-fallback-models:none" in config["policy_constraints"]
+
+
+def test_equilibrio_direct_failure_does_not_recurse(tmp_path):
+    result, tasks = run_equilibrio(tmp_path, failures=3)
+    assert result.status is not ProjectRunStatus.COMPLETED
+    assert [t.configuration.agent for t in tasks] == ["worker", "worker", "coordinator"]

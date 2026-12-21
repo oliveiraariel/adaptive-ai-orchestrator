@@ -17,6 +17,7 @@ import shlex
 import subprocess
 import tempfile
 
+from application.equilibrio import MODEL as EQUILIBRIO_MODEL
 from application.model_routing_policy import ModelRoutingPolicy
 
 
@@ -168,7 +169,15 @@ class ExecutionProfile:
         )
 
 
+
 BUILTIN_PROFILES = {
+    "equilibrio": ExecutionProfile(
+        name="equilibrio",
+        planner_model=EQUILIBRIO_MODEL, planner_thinking="low",
+        worker_model=EQUILIBRIO_MODEL, worker_thinking="low",
+        quality_direct_fallback=True, concurrency_mode="AUTO",
+        max_concurrency=3, worker_stall_overflow_slots=0,
+    ),
     "original": ExecutionProfile(name="original"),
     "gpt-terra-medium-low": ExecutionProfile(
         name="gpt-terra-medium-low",

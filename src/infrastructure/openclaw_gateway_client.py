@@ -352,6 +352,7 @@ class OpenClawGatewayClient(OpenClawClient):
                     "key": session_key,
                     "agentId": agent_id,
                     "model": model_ref,
+                    **({"fastMode": False} if "adaptive-speed:standard" in policy_constraints else {}),
                 },
             )
 

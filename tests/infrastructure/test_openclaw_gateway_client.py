@@ -1412,3 +1412,29 @@ def test_live_run_reconciles_after_transport_exception(monkeypatch, tmp_path) ->
     assert result["result_transport"]["authoritative"] is True
     assert result["worker_protocol"]["completion_state"] == "RESULT_VERIFIED"
     assert target.manifest_path.exists()
+
+
+def test_equilibrio_disables_fast_mode(monkeypatch):
+    client = OpenClawGatewayClient(GatewayConfig())
+    patches = []
+
+    def rpc(method, params):
+        if method == "sessions.patch":
+            patches.append(params)
+            return {"ok": True}
+        assert method == "agent"
+        assert params["thinking"] == "low"
+        return {"runId": "equilibrio-run", "acceptedAt": 123}
+
+    monkeypatch.setattr(client, "_rpc", rpc)
+    client.submit({
+        "task_id": "balanced", "work_unit_id": "wu-balanced", "objective": "Check",
+        "scope": "", "context": [], "inputs": [], "artifacts": [], "decisions": [],
+        "dependencies": [], "constraints": [], "expected_output": ["done"],
+        "acceptance_criteria": ["runtime-completed"],
+        "configuration": {
+            "agent": "worker", "model": "openai/gpt-6.3-astra", "provider": "openai",
+            "thinking": "low", "policy_constraints": ["adaptive-speed:standard"],
+        },
+    })
+    assert patches[0]["fastMode"] is False

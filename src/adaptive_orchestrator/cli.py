@@ -1208,6 +1208,9 @@ def _orchestrate(args: argparse.Namespace) -> int:
                 max_concurrency=profile_max_concurrency,
             )
             plan = planner.plan(planning_request)
+            if profile.name == "equilibrio":
+                from application.equilibrio import with_review
+                plan = with_review(plan)
             if engineering:
                 for unit in plan.work_units:
                     engineering.check(unit, planning_request.constraints)
@@ -2305,6 +2308,10 @@ def _switch_execution_profile(args: argparse.Namespace) -> int:
                     "Quality fallback direto requires a distinct existing planner-agent."
                 )
             previous = request.get("execution_profile_snapshot")
+            if ((previous or {}).get("name") == "equilibrio") != (selected.name == "equilibrio"):
+                raise ExecutionProfileError(
+                    "Equilibrio changes the review graph. Start a new orchestration."
+                )
             request["execution_profile_snapshot"] = selected.to_dict()
             request["concurrency_mode"] = selected.concurrency_mode or "AUTO"
             request["max_concurrency"] = selected.max_concurrency or 4
@@ -2614,6 +2621,8 @@ def _runtime(
         **(
             {
                 "model_routing_policy": execution_profile.routing_policy(profile_role),
+                **({"equilibrio": True} if execution_profile.name == "equilibrio"
+                   else {}),
                 **(
                     {
                         "owner_agent": owner_agent,
