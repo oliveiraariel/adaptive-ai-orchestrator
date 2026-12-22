@@ -390,6 +390,7 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
         recovery_yield_requested = False
         recovery_yield_reason = ""
         quota_halted = False
+        infrastructure_halted = False
         last_productive_activity_at = time.monotonic()
         takeovers = (
             GovernedTakeoverStore(project_root=self._checkpoint_store.project_root)
@@ -486,7 +487,7 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                         for key, spec in specs.items()
                     },
                 } if baseline else None,
-                force_pause=quota_halted,
+                force_pause=quota_halted or infrastructure_halted,
             )
 
         def engineering_blocked(unit_id: str) -> bool:
@@ -958,7 +959,7 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                         persist()
 
                 unfinished = self._unfinished(work_units)
-                pause_requested = self._pause_requested(orchestration_id) or quota_halted
+                pause_requested = self._pause_requested(orchestration_id) or quota_halted or infrastructure_halted
                 if pause_requested and not active:
                     persist(terminal=False)
                     if self._on_quiescent is not None:
@@ -969,8 +970,8 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                         status="PAUSED",
                         terminal=False,
                         reason=(
-                            "profile-model-capacity-exhausted"
-                            if quota_halted else "developer-requested-pause"
+                            "infrastructure-unavailable" if infrastructure_halted else
+                            "profile-model-capacity-exhausted" if quota_halted else "developer-requested-pause"
                         ),
                     )
                     break
@@ -1818,6 +1819,9 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                                     status="DISPATCHED",
                                 )
                                 continue
+                            if balanced and eq.infrastructure_failure(outcome.reason):
+                                infrastructure_halted = True
+                                outcome = replace(outcome, reason="INFRASTRUCTURE_UNAVAILABLE")
                             self._record_dispatch_failure(
                                 outcome=outcome,
                                 wave=generation,
@@ -1860,6 +1864,9 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                         except Exception as exc:  # adapter exception families vary
                             if "PROFILE_MODEL_CAPACITY_EXHAUSTED" in str(exc):
                                 quota_halted = True
+                            elif balanced and eq.infrastructure_failure(exc):
+                                infrastructure_halted = True
+                                exc = RuntimeError("INFRASTRUCTURE_UNAVAILABLE")
                             runtime_recovery_signal = self._handle_runtime_result_error(
                                 outcome=outcome,
                                 error=exc,
@@ -2434,7 +2441,7 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
 
         if len(completed_ids) == len(work_units):
             status = ProjectRunStatus.COMPLETED
-        elif self._pause_requested(orchestration_id):
+        elif infrastructure_halted or self._pause_requested(orchestration_id):
             status = ProjectRunStatus.PAUSED
         elif recovery_required_ids and not blocked_ids:
             status = ProjectRunStatus.RECOVERY_REQUIRED
@@ -3555,7 +3562,8 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
         if work_unit.state is WorkUnitState.RUNNING:
             work_unit.start_evaluation()
             work_unit.require_revision()
-        if "PROFILE_MODEL_CAPACITY_EXHAUSTED" in str(error):
+        infra = str(error) == "INFRASTRUCTURE_UNAVAILABLE"
+        if infra or "PROFILE_MODEL_CAPACITY_EXHAUSTED" in str(error):
             # No silent retries on the same depleted model and no direct
             # coordinator escalation to evade profile quota constraints.
             work_unit.mark_blocked()
@@ -3569,10 +3577,11 @@ class RunContinuousProjectOrchestration(RunProjectOrchestration):
                 execution_id=(outcome.execution.id if outcome.execution else None),
                 external_id=(outcome.execution.external_id if outcome.execution else None),
                 verdict="RETURNED",
-                reason="PROFILE_MODEL_CAPACITY_EXHAUSTED: primary and authorized secondary unavailable",
+                reason="INFRASTRUCTURE_UNAVAILABLE" if infra else "PROFILE_MODEL_CAPACITY_EXHAUSTED: primary and authorized secondary unavailable",
                 strategy=strategy_generations[work_unit_id],
             ))
             revision_feedback[work_unit_id] = (
+                "INFRASTRUCTURE_UNAVAILABLE: verify connectivity before resume" if infra else
                 "PROFILE_MODEL_CAPACITY_EXHAUSTED: no permitted language model "
                 "capacity. Resume only after the provider budget is restored, "
                 "with explicit governed authorization."

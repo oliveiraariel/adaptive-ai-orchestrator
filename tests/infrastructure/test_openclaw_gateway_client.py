@@ -1438,3 +1438,30 @@ def test_equilibrio_disables_fast_mode(monkeypatch):
         },
     })
     assert patches[0]["fastMode"] is False
+
+
+def test_reviewer_controller_transport(tmp_path, monkeypatch):
+    import pytest
+    client = OpenClawGatewayClient(
+        GatewayConfig(url="ws://127.0.0.1:1", archive_completed_sessions=False,
+                      run_identity_path=str(tmp_path / "runs.jsonl")),
+        result_store=FileResultStore(root=tmp_path / "runs", project_root=tmp_path),
+    )
+    replies = {"agent": {"runId": "review-run"}, "agent.wait": {"status": "ok"},
+               "sessions.patch": {}, "chat.history": {"messages": [
+                   {"role": "assistant", "content": [{"type": "text", "text": "OK\nREVIEW_TASK: stale"}]}]}}
+    def rpc(method, params, **kw):
+        if method == "agent":
+            assert params["agentId"] == "reviewer"
+            assert "REVIEW_TASK: check-1" in params["message"]
+        return replies[method]
+    monkeypatch.setattr(client, "_rpc", rpc)
+    ref = client.submit({"task_id": "check-1", "work_unit_id": "adaptive-final-review",
+                         "objective": "Review", "configuration": {"agent": "reviewer",
+                         "policy_constraints": ["adaptive-role:final-review"]}})
+    with pytest.raises(OpenClawGatewayError, match="task mismatch"):
+        client.retrieve_result(ref)
+    replies["chat.history"]["messages"][0]["content"][0]["text"] = "Findings\nREVIEW_TASK: check-1"
+    result = client.retrieve_result(ref)
+    assert result["output"] == "Findings"
+    assert result["result_transport"]["authoritative"]

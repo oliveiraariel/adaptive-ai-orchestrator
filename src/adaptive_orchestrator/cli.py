@@ -1154,6 +1154,7 @@ def _orchestrate(args: argparse.Namespace) -> int:
         if (
             profile.max_concurrency is not None
             and args.max_concurrency not in (4, profile.max_concurrency)
+            and not (profile.name == "equilibrio" and args.max_concurrency == 1)
         ):
             raise ExecutionProfileError(
                 "Explicit concurrency conflicts with execution profile."
@@ -1169,6 +1170,8 @@ def _orchestrate(args: argparse.Namespace) -> int:
         return _print_error(exc)
     profile_concurrency_mode = profile.concurrency_mode or args.concurrency_mode
     profile_max_concurrency = profile.max_concurrency or args.max_concurrency
+    if profile.name == "equilibrio" and args.max_concurrency == 1:
+        profile_max_concurrency = 1
     profile_overflow_slots = (
         0 if profile_concurrency_mode == "FIXED"
         else (
@@ -2333,7 +2336,8 @@ def _switch_execution_profile(args: argparse.Namespace) -> int:
                 )
             request["execution_profile_snapshot"] = selected.to_dict()
             request["concurrency_mode"] = selected.concurrency_mode or "AUTO"
-            request["max_concurrency"] = selected.max_concurrency or 4
+            if selected.name != "equilibrio" or request.get("max_concurrency") != 1:
+                request["max_concurrency"] = selected.max_concurrency or 4
             request["worker_stall_overflow_slots"] = (
                 0 if selected.concurrency_mode == "FIXED"
                 else (

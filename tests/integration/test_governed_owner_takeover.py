@@ -176,7 +176,7 @@ def test_policy_can_choose_direct_owner_after_exhausted_worker(tmp_path, monkeyp
     assert takeover.current("orch-policy", "wu-1")["state"] == "COMPLETED"
 
 
-def run_equilibrio(tmp_path, failures=0, approve=True, count=1):
+def run_equilibrio(tmp_path, failures=0, approve=True, count=1, error=None, slots=3):
     from application.equilibrio import APPROVAL, REVIEW
     from application.execution_profiles import get_profile
 
@@ -184,6 +184,7 @@ def run_equilibrio(tmp_path, failures=0, approve=True, count=1):
         def retrieve_result(self, execution):
             index = int(execution.external_id.split("-")[1])
             if index <= failures:
+                if error: raise error
                 raise RuntimeError("worker exhausted its attempts")
             result = AgentRuntimeResult(
                 execution=replace(execution, status=AgentRuntimeStatus.COMPLETED),
@@ -205,7 +206,7 @@ def run_equilibrio(tmp_path, failures=0, approve=True, count=1):
     result = runner.execute(ProjectOrchestrationRequest(
         objective="Complete the planned review", orchestration_id="balanced",
         agent="worker", planner_agent="coordinator", plan=plan,
-        max_concurrency=3, max_waves=16, max_replans=0,
+        max_concurrency=slots, max_waves=16, max_replans=0,
         max_attempts_per_work_unit=1, max_strategies_per_work_unit=1,
         execution_profile_snapshot=get_profile("equilibrio").to_dict(),
         recovery_loop_mode=RecoveryLoopMode.ENABLED, acceptance_mode=AcceptanceMode.STRICT,
@@ -269,3 +270,17 @@ def test_equilibrio_direct_failure_does_not_recurse(tmp_path):
     result, tasks = run_equilibrio(tmp_path, failures=3)
     assert result.status is not ProjectRunStatus.COMPLETED
     assert [t.configuration.agent for t in tasks] == ["worker", "worker", "coordinator"]
+
+
+def test_managed_reviewer_and_serial_ceiling(tmp_path, monkeypatch):
+    monkeypatch.setenv("ADAPTIVE_REVIEW_AGENT", "reviewer")
+    result, tasks = run_equilibrio(tmp_path, count=4, slots=1)
+    assert result.status is ProjectRunStatus.COMPLETED
+    assert result.max_parallelism_observed == 1
+    assert [task.configuration.agent for task in tasks] == ["worker"] * 4 + ["reviewer"]
+
+
+def test_network_error_does_not_trigger_owner_takeover(tmp_path):
+    result, tasks = run_equilibrio(tmp_path, failures=1, error=ConnectionError("offline"))
+    assert len(tasks) == 1
+    assert result.status is ProjectRunStatus.PAUSED
