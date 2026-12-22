@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from adaptive_orchestrator.local_gateway import gateway_token
 import json
 import os
 import subprocess
@@ -393,6 +394,8 @@ def build_parser() -> argparse.ArgumentParser:
         "doctor",
         help="Report inbound bridge prerequisites without revealing secrets.",
     )
+    doctor.add_argument("--check-gateway", action="store_true",
+                        help="Authenticate and query Gateway health without dispatching work.")
     doctor.add_argument(
         "--gateway-url",
         default=os.environ.get("OPENCLAW_GATEWAY_URL", "ws://127.0.0.1:18789"),
@@ -663,7 +666,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _manage_agent_roles(args)
 
     if args.command == "doctor":
-        return _doctor(args.gateway_url)
+        return _doctor(args.gateway_url, args.check_gateway)
     if args.command == "run":
         return _run(args)
     if args.command == "dispatch":
@@ -697,25 +700,41 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 2
 
 
-def _doctor(gateway_url: str) -> int:
+def _doctor(gateway_url: str, check: bool = False) -> int:
+    try:
+        token = gateway_token(gateway_url)
+    except ValueError:
+        print(json.dumps({"ok": False, "gateway_token_available": False,
+                          "gateway_authenticated": False}))
+        return 1
     registry = _find_skill_registry(required=False)
     payload = {
         "ok": True,
         "adaptive_version": __version__,
         "gateway_url": gateway_url,
-        "gateway_token_available": bool(os.environ.get("OPENCLAW_GATEWAY_TOKEN")),
+        "gateway_token_available": bool(token),
         "gateway_password_available": bool(
             os.environ.get("OPENCLAW_GATEWAY_PASSWORD")
         ),
         "skill_registry_available": registry is not None,
         "skill_registry_path": str(registry) if registry is not None else None,
         "auth_note": (
-            "Credentials are read from OPENCLAW_GATEWAY_TOKEN or "
-            "OPENCLAW_GATEWAY_PASSWORD and are never printed."
+            "Managed mode uses a private local file. Otherwise use OPENCLAW_GATEWAY_TOKEN or "
+            "OPENCLAW_GATEWAY_PASSWORD. Credentials are never printed."
         ),
     }
+    if check:
+        config = GatewayConfig(url=gateway_url, token=token,
+                               password=os.getenv("OPENCLAW_GATEWAY_PASSWORD"),
+                               timeout_seconds=8)
+        try:
+            authenticated = bool(token or config.password) and OpenClawGatewayClient(config).check_health()
+        except Exception:
+            # Never echo server error payloads, which may contain credentials.
+            authenticated = False
+        payload.update(ok=authenticated, gateway_authenticated=authenticated)
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
-    return 0
+    return 0 if payload["ok"] else 1
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -2610,7 +2629,7 @@ def _runtime(
         )
     config = GatewayConfig(
         url=args.gateway_url,
-        token=os.environ.get("OPENCLAW_GATEWAY_TOKEN"),
+        token=gateway_token(args.gateway_url),
         password=os.environ.get("OPENCLAW_GATEWAY_PASSWORD"),
         agent_wait_timeout_ms=args.wait_timeout_ms,
     )

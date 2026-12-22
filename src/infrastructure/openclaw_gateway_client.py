@@ -1052,6 +1052,9 @@ class OpenClawGatewayClient(OpenClawClient):
             return False
         return default
 
+    def check_health(self) -> bool:
+        return self._rpc("health", {}).get("ok") is True
+
     def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         assert connect is not None
         request_id = str(uuid.uuid4())
@@ -1060,6 +1063,7 @@ class OpenClawGatewayClient(OpenClawClient):
         try:
             with connect(
                 self._config.url,
+                **({"proxy": None} if self._config.url == "ws://127.0.0.1:18789" else {}),
                 open_timeout=self._config.timeout_seconds,
                 close_timeout=self._config.timeout_seconds,
             ) as websocket:

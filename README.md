@@ -463,3 +463,12 @@ observability metadata only: each execution still has its own
 ## Engenharia de sistemas completos
 
 [Perfil opcional full-system/v1](docs/process/FULL-SYSTEM-V1.md) com descoberta, aprovações, rastreabilidade e verificação de entrega.
+
+### DevStation local gateway check
+
+With ADAPTIVE_LOCAL_GATEWAY=1, Adaptive uses only ws://127.0.0.1:18789
+and reads ~/.openclaw/secrets/adaptive-gateway-token.txt for diagnostics and
+dispatch. The file must be private, regular and owned by the current user.
+Run `adaptive-orchestrator doctor --check-gateway` to perform the authenticated
+health RPC. The client can create local device state. No work is dispatched.
+Plain `doctor` checks availability only.
