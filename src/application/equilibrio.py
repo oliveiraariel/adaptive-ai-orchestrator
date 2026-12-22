@@ -22,7 +22,10 @@ def with_review(plan):
     )
     existing = next((u for u in plan.work_units if u.id == REVIEW), None)
     if existing is not None:
-        if existing != review:
+        if existing != review or any(
+            PlannedDependency(u.id, REVIEW) not in plan.dependencies
+            for u in plan.work_units if u.id != REVIEW
+        ):
             raise ValueError("Reserved Equilibrio review id")
         return plan
     return replace(
@@ -53,6 +56,10 @@ def assign_role(assignment, recovery, direct=False):
         policy_constraints=(*assignment.configuration.policy_constraints,
                             "adaptive-role:" + role, *((MEDIUM,) if medium else ())),
     )
+    if review:
+        import os
+        if os.getenv("ADAPTIVE_REVIEW_AGENT") == "reviewer":
+            config = replace(config, agent="reviewer")
     task = assignment.task_package
     if recovery:
         task = replace(task, context=(*task.context,
@@ -61,3 +68,17 @@ def assign_role(assignment, recovery, direct=False):
             "Report remaining blockers and tests performed."))
     return replace(assignment, configuration=config,
                    task_package=replace(task, configuration=config))
+
+
+def infrastructure_failure(error):
+    """Transport failures are not evidence of a defective delivery."""
+    if isinstance(error, (TimeoutError, ConnectionError)):
+        return True
+    message = str(error).casefold()
+    return any(term in message for term in (
+        "openclaw gateway", "gateway token", "unauthorized", "forbidden",
+        "authentication failed", "invalid api key", "connection refused",
+        "connection reset", "timed out", "network is unreachable", "websocket",
+        "provider unavailable", "service unavailable", "rate limit", "quota exceeded",
+        "gateway timeout", "review transport", "missing scope", "pairing required",
+    )) or type(error).__name__ == "OpenClawGatewayError"

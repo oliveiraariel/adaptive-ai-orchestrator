@@ -30,7 +30,10 @@ class SimulatedGatewayClient:
         self._run_id = "gateway:durable-single-worker"
 
     def submit(self, _task_payload):
-        return self._run_id
+        self.review = _task_payload["work_unit_id"] == "adaptive-final-review"
+        if self.review:
+            assert _task_payload["configuration"]["agent"] == "reviewer"
+        return self._run_id + ("-review" if self.review else "")
 
     def get_status(self, _external_id):
         return "COMPLETED"
@@ -43,6 +46,7 @@ class SimulatedGatewayClient:
                 "ADAPTIVE_WORK_STATUS: COMPLETE\n"
                 "ADAPTIVE_BLOCKER_TYPE: NONE\n"
                 "ADAPTIVE_UNMET_CRITERIA: NONE"
+                + ("\nADAPTIVE_FINAL_REVIEW: APPROVED" if self.review else "")
             ),
         }
 
@@ -75,9 +79,20 @@ def _wait_for_json(url: str, predicate) -> dict:
     raise AssertionError(f"Timed out waiting for {url}: {last_error}")
 
 
+@pytest.mark.parametrize("balanced", [False, True])
 def test_durable_single_worker_cli_checkpoint_and_control_room_projection(
-    monkeypatch, tmp_path, capsys
+    monkeypatch, tmp_path, capsys, balanced
 ) -> None:
+    if balanced:
+        from application import execution_profiles as profiles
+        monkeypatch.setenv("ADAPTIVE_EXECUTION_PROFILE_SELECTION_FILE", str(tmp_path/"profile.json"))
+        monkeypatch.setenv("ADAPTIVE_AGENT_ROLE_SELECTION_FILE", str(tmp_path/"roles.json"))
+        monkeypatch.setenv("ADAPTIVE_OPENAI_OAUTH_PROFILE", "openai:test")
+        monkeypatch.setenv("ADAPTIVE_REVIEW_AGENT", "reviewer")
+        monkeypatch.setattr(profiles, "eligible_openclaw_agents", lambda *args: {"main", "executor", "reviewer"})
+        consent = dict(authorized=True, actor="test", reason="test")
+        profiles.set_default_agent_roles("main", "executor", **consent)
+        profiles.set_default_execution_profile("equilibrio", **consent)
     control_room = Path(__file__).resolve().parents[3] / "adaptive-control-room"
     if not (control_room / "src" / "server.js").is_file():
         pytest.skip("Control Room sibling checkout is unavailable for local integration")
@@ -157,7 +172,7 @@ def test_durable_single_worker_cli_checkpoint_and_control_room_projection(
                 "--max-concurrency",
                 "1",
                 "--concurrency-mode",
-                "FIXED",
+                "AUTO" if balanced else "FIXED",
             ]
         ) == 0
         result = json.loads(capsys.readouterr().out)
@@ -170,7 +185,13 @@ def test_durable_single_worker_cli_checkpoint_and_control_room_projection(
         )
         assert checkpoint is not None
         assert checkpoint["terminal"] is True
-        assert checkpoint["work_unit_states"] == {"implement": "COMPLETED"}
+        expected = {"implement": "COMPLETED"}
+        if balanced:
+            expected["adaptive-final-review"] = "COMPLETED"
+            assert checkpoint["request"]["max_concurrency"] == 1
+            from application.continuous_project_orchestration import RunContinuousProjectOrchestration
+            assert RunContinuousProjectOrchestration._request_from_checkpoint(checkpoint).max_concurrency == 1
+        assert checkpoint["work_unit_states"] == expected
 
         snapshot = _wait_for_json(
             f"http://127.0.0.1:{port}/api/snapshot",
@@ -186,7 +207,7 @@ def test_durable_single_worker_cli_checkpoint_and_control_room_projection(
             if item["orchestration_id"] == "durable-single-worker-e2e"
         ]
         assert len(sessions) == 1
-        assert sessions[0]["work_unit_count"] == 1
+        assert sessions[0]["work_unit_count"] == len(expected)
         card = next(
             item
             for item in snapshot["session_cards"]
