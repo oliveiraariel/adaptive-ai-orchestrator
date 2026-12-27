@@ -35,7 +35,7 @@ _BASE_FIELDS = frozenset({
 })
 _EXTRA_FIELDS = frozenset({
     "planner_fallback_models", "worker_fallback_models",
-    "quality_direct_fallback", "direct_owner_mode",
+    "quality_direct_fallback", "direct_owner_mode", "route_revision",
 })
 _FIELDS = _BASE_FIELDS | _EXTRA_FIELDS
 
@@ -55,8 +55,18 @@ class ExecutionProfile:
     worker_fallback_models: tuple[str, ...] = ()
     quality_direct_fallback: bool = False
     direct_owner_mode: bool = False
+    route_revision: str | None = None
 
     def __post_init__(self) -> None:
+        if self.route_revision is not None:
+            from application.role_routes import load_routes
+            try:
+                if (self.name != "equilibrio" or self.max_concurrency != 3
+                        or self.worker_stall_overflow_slots != 0):
+                    raise ValueError()
+                load_routes(self.route_revision)
+            except (OSError, ValueError, TypeError) as exc:
+                raise ExecutionProfileError("Missing or invalid local role routes.") from exc
         if not isinstance(self.name, str) or not _NAME.fullmatch(self.name):
             raise ExecutionProfileError("Invalid profile name.")
         for role in ("planner", "worker"):
@@ -115,7 +125,8 @@ class ExecutionProfile:
             )
 
     def to_dict(self) -> dict:
-        return {field: getattr(self, field) for field in sorted(_FIELDS)}
+        return {field: getattr(self, field) for field in sorted(_FIELDS)
+                if field != "route_revision" or self.route_revision is not None}
 
     @classmethod
     def from_dict(cls, data: dict) -> "ExecutionProfile":
@@ -132,6 +143,8 @@ class ExecutionProfile:
         if role not in ("planner", "worker"):
             raise ExecutionProfileError("Unknown execution role.")
         policy = ModelRoutingPolicy.from_env()
+        if self.route_revision is not None:
+            return replace(policy, pinned_fallback_models=())
         model = getattr(self, f"{role}_model")
         if model is None:
             return policy
@@ -431,7 +444,16 @@ def select_new_project_profile(
                 "An alternate execution profile requires explicit human authorization: "
                 "--authorize-profile-override, --profile-override-actor and --profile-override-reason."
             )
-    return get_profile(chosen)
+    profile = get_profile(chosen)
+    if profile.name == "equilibrio":
+        from application.role_routes import active_revision
+        try:
+            revision = active_revision()
+        except (OSError, ValueError) as exc:
+            raise ExecutionProfileError("Cannot read local route selection") from exc
+        if revision is not None:
+            profile = replace(profile, route_revision=revision)
+    return profile
 
 
 @dataclass(frozen=True)

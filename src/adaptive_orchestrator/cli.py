@@ -2644,6 +2644,8 @@ def _runtime(
         **(
             {
                 "model_routing_policy": execution_profile.routing_policy(profile_role),
+                **({"route_revision": execution_profile.route_revision,
+                    "planner": profile_role == "planner"} if execution_profile.route_revision else {}),
                 **({"equilibrio": True} if execution_profile.name == "equilibrio"
                    else {}),
                 **(

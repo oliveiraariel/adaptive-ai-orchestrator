@@ -64,6 +64,8 @@ class OpenClawAdapter(AgentRuntime):
         owner_agent: str | None = None,
         owner_model_routing_policy: ModelRoutingPolicy | None = None,
         equilibrio: bool = False,
+        route_revision: str | None = None,
+        planner: bool = False,
         audit_log: ModelRoutingAuditLog | None = None,
         observability: ObservabilitySink | None = None,
     ) -> None:
@@ -72,12 +74,32 @@ class OpenClawAdapter(AgentRuntime):
         self._routing_policy = model_routing_policy or ModelRoutingPolicy.from_env()
         self._owner_agent = owner_agent
         self._owner_policy = owner_model_routing_policy
+        from application.role_routes import RoleRoutes
+        self._routes = RoleRoutes(route_revision, planner) if route_revision else None
         self._equilibrio = equilibrio
         self._audit = audit_log or ModelRoutingAuditLog()
         self._observability = observability or NullObservabilitySink()
         self._routing_executions: dict[str, _RoutingExecutionState] = {}
 
     def submit(self, task: TaskPackage) -> ExecutionReference:
+        if self._routes is None:
+            return self._dispatch(task)
+        routes = self._routes
+        reservation = object()
+        with routes.lock:
+            decision = routes.choose(task)
+            routes.leases[reservation] = (task.orchestration_id, decision.reason)
+        try:
+            execution = self._dispatch(task, decision)
+        except Exception:
+            with routes.lock:
+                routes.leases.pop(reservation)
+            raise
+        with routes.lock:
+            routes.leases[execution.id] = routes.leases.pop(reservation)
+        return execution
+
+    def _dispatch(self, task, selected=None):
         configuration = task.configuration
         assert configuration is not None
 
@@ -88,13 +110,15 @@ class OpenClawAdapter(AgentRuntime):
             and configuration.agent == self._owner_agent
             else self._routing_policy
         )
-        if self._equilibrio:
+        if self._equilibrio and not selected:
             from application.equilibrio import MEDIUM, MODEL
             medium = (configuration.agent == self._owner_agent
                       or MEDIUM in configuration.policy_constraints)
             routing = replace(routing, pinned_model=MODEL, pinned_fallback_models=(),
                               pinned_thinking="medium" if medium else "low")
-        decision = routing.select(task)
+        if selected:
+            routing = replace(routing, pinned_fallback_models=())
+        decision = selected or routing.select(task)
         thinking_constraint = (
             f"adaptive-thinking-level:{decision.thinking}"
             if decision.thinking is not None
@@ -113,7 +137,7 @@ class OpenClawAdapter(AgentRuntime):
             if (
                 decision.provider == "openai"
                 and (
-                    decision.model == "openai/gpt-5.6-luna"
+                    (decision.model == "openai/gpt-5.6-luna" and not selected)
                     or decision.tier == "execution-profile"
                 )
             )
@@ -127,6 +151,7 @@ class OpenClawAdapter(AgentRuntime):
             thinking=decision.thinking,
             policy_constraints=(
                 *configuration.policy_constraints,
+                *(("adaptive-route:" + decision.reason,) if selected else ()),
                 *(("adaptive-speed:standard",) if self._equilibrio else ()),
                 f"adaptive-model-tier:{decision.tier}",
                 f"adaptive-model-routing-reason:{decision.reason}",
@@ -158,7 +183,7 @@ class OpenClawAdapter(AgentRuntime):
                     if (
                         decision.provider == "openai"
                         and (
-                            decision.model == "openai/gpt-5.6-luna"
+                            (decision.model == "openai/gpt-5.6-luna" and not selected)
                             or decision.tier == "execution-profile"
                         )
                     )
@@ -197,7 +222,7 @@ class OpenClawAdapter(AgentRuntime):
                 if (
                     decision.provider == "openai"
                     and (
-                        decision.model == "openai/gpt-5.6-luna"
+                        (decision.model == "openai/gpt-5.6-luna" and not selected)
                         or decision.tier == "execution-profile"
                     )
                 )
@@ -230,6 +255,14 @@ class OpenClawAdapter(AgentRuntime):
         if not callable(recover):
             raise RuntimeError("Runtime recovery unsupported.")
         run = recover(external_id)
+        if self._routes:
+            payload = run.task_payload
+            role = payload.get("route_role")
+            expected = self._routes.routes.get(role)
+            if not expected or payload.get("route_model") != expected["model"]:
+                raise ValueError("Recovered role route mismatch")
+            with self._routes.lock:
+                self._routes.leases[f"openclaw:{external_id}"] = (payload["orchestration_id"], role)
         execution = ExecutionReference(
             id=f"openclaw:{external_id}",
             runtime=self.RUNTIME_NAME,
@@ -255,10 +288,30 @@ class OpenClawAdapter(AgentRuntime):
         execution: ExecutionReference,
     ) -> AgentRuntimeResult:
         self._ensure_openclaw_execution(execution)
+        try:
+            return self._collect(execution)
+        finally:
+            self._release(execution)
+
+    def _release(self, execution):
+        if self._routes:
+            with self._routes.lock:
+                self._routes.leases.pop(execution.id, None)
+
+    def _collect(self, execution):
         state = self._routing_executions.get(execution.id)
 
         try:
             raw_result = self._client.retrieve_result(execution.external_id)
+            if self._routes:
+                role = raw_result.get("verified_role") if isinstance(raw_result, dict) else None
+                model = raw_result.get("verified_model") if role else None
+                with self._routes.lock:
+                    oid, expected = self._routes.leases[execution.id]
+                if role != expected or model != self._routes.routes[expected]["model"]:
+                    raise AgentRuntimeError("OpenClaw Gateway: role route unverified")
+                self._audit.append(dict(event="model-verified", orchestration_id=oid,
+                                        execution_id=execution.id, role=role, model=model))
             self._enforce_worker_protocol_result(raw_result)
             status = self.get_status(execution)
             if self._worker_protocol_result_verified(raw_result):
@@ -518,6 +571,7 @@ class OpenClawAdapter(AgentRuntime):
         self._ensure_openclaw_execution(execution)
 
         self._client.cancel(execution.external_id)
+        self._release(execution)
 
         cancelled = replace(
             execution,
