@@ -319,11 +319,12 @@ class OpenClawGatewayClient(OpenClawClient):
         )
         role = next((x.partition(":")[2] for x in configuration.get("policy_constraints", ())
                      if x.startswith("adaptive-route:")), None)
+        session_id = task_id
         if role:
             task_payload = dict(task_payload, route_model=configuration["model"], route_role=role)
-            task_id = hashlib.sha256(json.dumps([orchestration_id, task_id]).encode()).hexdigest()
-        session_key = f"agent:{agent_id}:orchestrator:{task_id}"
-        idempotency_key = f"orchestrator:{task_id}"
+            session_id = hashlib.sha256(json.dumps([orchestration_id, task_id]).encode()).hexdigest()
+        session_key = f"agent:{agent_id}:orchestrator:{session_id}"
+        idempotency_key = f"orchestrator:{session_id}"
         if runtime_attempt > 1:
             # A failed executor must not retain the conversation/claim of its
             # replacement. The Work Unit ID stays stable, the session does not.

@@ -89,3 +89,39 @@ def test_verify_receipt_or_recovery_history_and_never_retry(revision, tmp_path):
     with pytest.raises(OpenClawGatewayError):
         client.retrieve_result("gateway:abc")
     client._submit_task.assert_not_called()
+
+
+def test_routed_reviewer_keeps_task_marker_across_resume(tmp_path, revision):
+    from infrastructure.result_store import FileResultStore
+
+    config = GatewayConfig(run_identity_path=str(tmp_path / "identity"), archive_completed_sessions=False)
+    store = FileResultStore(root=tmp_path / "runs", project_root=tmp_path)
+    client = OpenClawGatewayClient(config, result_store=store)
+    runtime = OpenClawAdapter(client, equilibrio=True, route_revision=revision)
+    review = task("adaptive-final-review", "final-review", "reviewer")
+
+    def rpc(method, params):
+        if method == "sessions.patch":
+            assert params["model"] == "provider/reviewer"
+            return dict(ok=True, key=params["key"],
+                        resolved=dict(modelProvider="provider", model="reviewer", thinkingLevel="low"))
+        if method == "agent":
+            assert review.task_id not in params["sessionKey"]
+            assert "REVIEW_TASK: " + review.task_id + "\n" in params["message"]
+            return dict(runId="review-run")
+        if method == "agent.wait":
+            return dict(status="ok", terminalReceipt=dict(runId="review-run", rerouted=False,
+                        effective=dict(provider="provider", model="reviewer")))
+        assert method == "chat.history"
+        return dict(messages=[dict(role="assistant", content=[
+            dict(type="text", text="Findings\nREVIEW_TASK: " + review.task_id)])])
+
+    client._rpc = rpc
+    ref = runtime.submit(review)
+    restored = OpenClawGatewayClient(config, result_store=store)
+    restored._rpc = rpc
+    resume = OpenClawAdapter(restored, equilibrio=True, route_revision=revision)
+    result = resume.retrieve_result(resume.recover_execution(ref.external_id))
+    assert result.raw_result["output"] == "Findings"
+    assert result.raw_result["verified_role"] == "reviewer"
+    assert result.raw_result["result_transport"]["authoritative"]
