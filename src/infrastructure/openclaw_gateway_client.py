@@ -243,6 +243,7 @@ class OpenClawGatewayClient(OpenClawClient):
                 "task_id": record["task_id"],
                 "orchestration_id": record["orchestration_id"],
                 "work_unit_id": record["work_unit_id"],
+                **{k: record[k] for k in ("route_model", "route_role") if k in record},
                 **({"configuration": {"agent": "reviewer", "policy_constraints": ["adaptive-role:final-review"]}}
                    if record["session_key"].startswith("agent:reviewer:orchestrator:") else {}),
             },
@@ -316,6 +317,11 @@ class OpenClawGatewayClient(OpenClawClient):
             correlation_id=orchestration_id,
             payload=task_payload,
         )
+        role = next((x.partition(":")[2] for x in configuration.get("policy_constraints", ())
+                     if x.startswith("adaptive-route:")), None)
+        if role:
+            task_payload = dict(task_payload, route_model=configuration["model"], route_role=role)
+            task_id = hashlib.sha256(json.dumps([orchestration_id, task_id]).encode()).hexdigest()
         session_key = f"agent:{agent_id}:orchestrator:{task_id}"
         idempotency_key = f"orchestrator:{task_id}"
         if runtime_attempt > 1:
@@ -383,15 +389,23 @@ class OpenClawGatewayClient(OpenClawClient):
             if isinstance(auth_profile, str) and auth_profile.strip():
                 model_ref = f"{model_ref}@{auth_profile.strip()}"
 
-            self._rpc(
+            patched = self._rpc(
                 "sessions.patch",
                 {
                     "key": session_key,
                     "agentId": agent_id,
                     "model": model_ref,
+                    **({"thinkingLevel": thinking} if role and thinking else {}),
                     **({"fastMode": False} if "adaptive-speed:standard" in policy_constraints else {}),
                 },
             )
+
+            if role:
+                resolved = patched.get("resolved") or {}
+                actual = f"{resolved.get('modelProvider')}/{resolved.get('model')}"
+                if (patched.get("ok") is not True or patched.get("key") != session_key
+                        or actual != model or (thinking and resolved.get("thinkingLevel") != thinking)):
+                    raise OpenClawGatewayError("Gateway rejected the requested role route")
 
         payload = self._rpc("agent", params)
         run_id = payload.get("runId")
@@ -433,6 +447,7 @@ class OpenClawGatewayClient(OpenClawClient):
             "result_target": run.result_target.as_payload() if run.result_target else None,
             "request_message_ref": run.request_message_ref,
             "runtime_attempt": run.runtime_attempt,
+            **{k: run.task_payload[k] for k in ("route_model", "route_role") if k in run.task_payload},
             "recorded_at": time.time(),
         }
         path = self._run_identity_path
@@ -467,6 +482,8 @@ class OpenClawGatewayClient(OpenClawClient):
             try:
                 result = self._retrieve_result_for_run(current_external_id, run)
             except OpenClawGatewayError as exc:
+                if run.task_payload.get("route_role"):
+                    raise  # A role assignment never authorizes another model.
                 configuration = run.task_payload.get("configuration")
                 if not isinstance(configuration, dict):
                     raise
@@ -545,6 +562,26 @@ class OpenClawGatewayClient(OpenClawClient):
             return result
 
 
+    def _verify_route(self, run, result):
+        role = run.task_payload.get("route_role")
+        if not role:
+            return {}
+        receipt = result.get("terminalReceipt")
+        if receipt is not None:
+            if (not isinstance(receipt, dict) or receipt.get("runId") != run.run_id
+                    or receipt.get("rerouted") is not False):
+                raise OpenClawGatewayError("Invalid model receipt or unexpected rerouting")
+            effective = receipt.get("effective")
+        else:
+            # Reconciliation after controller loss may only have session history.
+            history = self._rpc("chat.history", {"sessionKey": run.session_key})
+            effective = next((m for m in reversed(history.get("messages", []))
+                              if isinstance(m, dict) and m.get("role") == "assistant"), None)
+        if (not isinstance(effective, dict) or
+                f"{effective.get('provider')}/{effective.get('model')}" != run.task_payload["route_model"]):
+            raise OpenClawGatewayError("Missing or divergent effective model")
+        return dict(verified_role=role, verified_model=run.task_payload["route_model"])
+
     def _retrieve_result_for_run(
         self,
         external_id: str,
@@ -609,6 +646,7 @@ class OpenClawGatewayClient(OpenClawClient):
                         error = result.get("error") or "OpenClaw agent run failed."
                         raise OpenClawGatewayError(str(error))
 
+        verification = self._verify_route(run, result)
         output: str
         metadata: dict[str, Any] = {}
         result_transport: dict[str, object]
@@ -750,6 +788,7 @@ class OpenClawGatewayClient(OpenClawClient):
             **result,
             "output": output,
             **metadata,
+            **verification,
             "result_transport": result_transport,
             "worker_protocol": protocol_result,
             **({"session_lifecycle": lifecycle} if lifecycle is not None else {}),
