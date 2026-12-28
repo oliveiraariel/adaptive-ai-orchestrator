@@ -472,3 +472,7 @@ dispatch. The file must be private, regular and owned by the current user.
 Run `adaptive-orchestrator doctor --check-gateway` to perform the authenticated
 health RPC. The client can create local device state. No work is dispatched.
 Plain `doctor` checks availability only.
+
+## Remote execution
+
+[Experimental DevStation execution host and operating limits (PT-BR)](docs/cloud-runner.md)
