@@ -42,13 +42,19 @@ def load_routes(revision):
             or data.get("authorized") is not True or not isinstance(data.get("routes"), dict)
             or set(data["routes"]) != set(ROLES)):
         raise ValueError("Missing approved routes")
-    for item in data["routes"].values():
+    return validate_routes(data["routes"])
+
+
+def validate_routes(routes):
+    if not isinstance(routes, dict) or set(routes) != set(ROLES):
+        raise ValueError("Invalid roles")
+    for item in routes.values():
         if (not isinstance(item, dict) or set(item) != {"model", "thinking"}
                 or not isinstance(item["model"], str) or not re.fullmatch(
                     r"[a-z0-9][a-z0-9_.-]{0,79}/[A-Za-z0-9_.:/+-]{1,200}", item["model"])
                 or item["thinking"] not in LEVELS):
             raise ValueError("Invalid model or thinking level")
-    return data["routes"]
+    return routes
 
 
 class RoleRoutes:

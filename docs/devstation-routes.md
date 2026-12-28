@@ -5,3 +5,20 @@ The Bridge keeps the locked Equilíbrio selection and the main / executor / revi
 The document contains version 1, authorized true, an optional local profile ID, and routes keyed by chat, planner, worker1, worker2, worker3, specialist, direct and reviewer. Each route contains only model (provider/model) and thinking (a level advertised by the local Gateway). DevStation owns chat defaults. Adaptive stores only route_revision in the checkpoint in addition to existing fields. Keep prior approved revisions for resume. A missing revision blocks recovery. Portable user profiles omit authorization.
 
 The existing scheduler owns specialist admission, direct takeover and the final review barrier. Each live worker has a distinct lease. Recovered executions reacquire their saved lease. Every routed session checks sessions.patch before agent submission and the terminal receipt before accepting results. Reconciliation without a receipt requires assistant metadata from the same session. Failure stops this route without provider failover. Audit records named model-verified identify the role, model, execution and orchestration. Legacy profiles without route_revision retain their existing behavior.
+
+## Contrato de perfis v1
+
+Execute `python -I -m adaptive_orchestrator.profile_contract` no ambiente instalado.
+Uma requisição JSON por stdin, resposta JSON em stdout. Exemplo
+`{"version":1,"op":"capabilities"}`. Sucesso retorna version e result.
+Entrada inválida retorna invalid_request e código 2. Nenhuma operação grava arquivos.
+
+- validate recebe profiles (até 65, incluindo o padrão) e verifica ida e volta.
+- project recebe profile v1 completo. Um campo ausente nos executores significa
+  valores distintos. Preserve o perfil original como base.
+- resolve recebe profile e changes, alterações parciais por grupo. Orquestrador
+  corresponde ao planejador. Executor agrupa worker1 a worker3. Revisor é independente.
+  chat, specialist e direct permanecem intactos. O cliente pode fornecer session
+  com model e thinking efetivos e pedir "$session" em cada campo do orquestrador.
+  A resolução é explícita por execução. Não há captura automática da sessão,
+  autorização de execução, validação de disponibilidade no provedor ou mudança no OpenClaw.
