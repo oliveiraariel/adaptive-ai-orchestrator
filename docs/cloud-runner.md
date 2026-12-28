@@ -46,3 +46,11 @@ A consulta `{"check":"subscription"}` inspeciona o perfil Equilíbrio, as rotas 
 - A conferência inclui os modelos padrão dos agentes. Um perfil misto pode exigir mais de uma conta. Rotas ausentes, fontes ambíguas e modelos alternativos impedem a admissão no modo por assinatura.
 
 O trabalhador repete a verificação antes de baixar a revisão. Após corrigir uma recusa, envie novamente os mesmos dados. Consultar o estado não envia outra tarefa. A verificação é pontual. Ela não mede saldo, não bloqueia compras de créditos no provedor e não garante que o plano cobrirá toda solicitação. Evite alterar o perfil ou as contas durante uma execução. Não habilite créditos extras se quiser se limitar à franquia.
+
+## Fase 11 · Preparação da VPS
+
+Para usar o painel gráfico, instale o receptor desta fase conforme a preparação descrita acima. O alias anterior continua opcional. A nova consulta de diagnóstico usa `{"check":"vps"}` e devolve a versão 11 do protocolo e cinco indicadores booleanos. Exige Git, systemd-run, OpenClaw, Python do Adaptive, Bridge, uma lista de repositórios com pelo menos uma entrada válida, acesso ao gerenciador systemd do usuário, permanência da sessão (linger) e a autenticação da Bridge com as skills disponíveis.
+
+No console confiável do provedor leia `cat /etc/ssh/ssh_host_ed25519_key.pub`. Copie a linha pública para o DevStation. A chave do usuário é separada e deve estar autorizada para a conta Linux dedicada. Confirme em `loginctl show-user "$USER" -p Linger` se aparece yes. Se a política do servidor permitir, o administrador pode habilitar a permanência com `loginctl enable-linger NOME_DO_USUARIO`. O painel não executa essa alteração.
+
+O diagnóstico não testa cobrança, acesso individual a cada repositório ou recuperação após reiniciar a VPS. A desativação no cliente não encerra processos nem revoga chaves do servidor.

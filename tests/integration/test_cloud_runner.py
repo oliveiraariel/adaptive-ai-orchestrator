@@ -186,3 +186,23 @@ def test_failed_plan_check_can_be_retried_without_running_models(host):
     assert host["handle"](data)["state"]=="queued"
     assert host["handle"](data)["job"]==job
     assert len(queues)==2
+
+
+def test_readiness_only_returns_capabilities(host):
+    def probe(args, *_):
+        if "--check-gateway" in args:
+            return json.dumps(dict(gateway_authenticated=True, skill_registry_available=True, token="private"))
+        assert args[0] in ("/usr/bin/systemctl", "/usr/bin/loginctl")
+        return "yes" if "loginctl" in args[0] else "256"
+    host["call"]=probe
+    result=host["handle"]({"check":"vps"})
+    assert result["protocol"]==11
+    assert all(result["checks"][k] for k in ("service","repositories","gateway","linger"))
+    assert all(type(v) is bool for v in result["checks"].values())
+    assert not host["STORE"].exists()
+
+
+def test_readiness_reports_missing_services(host):
+    host["ALLOW"].unlink()
+    host["call"]=lambda *_: (_ for _ in ()).throw(OSError("private"))
+    assert not any(host["handle"]({"check":"vps"})["checks"].values())

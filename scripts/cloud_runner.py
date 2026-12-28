@@ -222,8 +222,39 @@ def execute(job):
         raise
 
 
+def readiness():
+    """No admission, inference, Git access or mutation of host configuration."""
+    checks = {"tools": all(os.access(p, os.X_OK) for p in
+              ("/usr/bin/git", "/usr/bin/systemd-run", HOME/".local/bin/openclaw", PYTHON))
+              and BRIDGE.is_file()}
+    try:
+        checks["repositories"] = any(re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", line)
+            for line in ALLOW.read_text().splitlines())
+    except (OSError, UnicodeError):
+        checks["repositories"] = False
+    probes = {
+        "service": ["/usr/bin/systemctl", "--user", "show", "--property=Version", "--value"],
+        "linger": ["/usr/bin/loginctl", "show-user", str(os.getuid()), "--property=Linger", "--value"],
+        "gateway": [PYTHON, "-I", BRIDGE, "--check-gateway"],
+    }
+    for name, args in probes.items():
+        try:
+            value = call(args, runtime(), 35 if name == "gateway" else 5)
+            if name == "gateway":
+                info = json.loads(value)
+                checks[name] = info["gateway_authenticated"] is True and info["skill_registry_available"] is True
+            else:
+                checks[name] = value == "yes" if name == "linger" else bool(value)
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            checks[name] = False
+    return {"protocol": 11, "checks": checks}
+
+
 def handle(request):
     check(isinstance(request, dict))
+    if request == {"check": "vps"}:
+        return readiness()
     if request == {"check": "subscription"}:
         return dict(state=subscription_check(runtime()))
     if set(request) == {"job"}:
