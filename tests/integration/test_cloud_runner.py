@@ -17,7 +17,7 @@ def host(tmp_path):
 
 
 def request():
-    return dict(repo="owner/project", sha="a"*40, objective="Implementar a revisão")
+    return dict(billing="metered",repo="owner/project", sha="a"*40, objective="Implementar a revisão")
 
 
 def test_queue_and_query_are_idempotent(host):
@@ -111,3 +111,78 @@ def test_refresh_reads_checkpoint_and_rejects_another_run(host):
     assert host["handle"](dict(job=job))["state"] == "COMPLETED"
     host["call"] = lambda *_: json.dumps(dict(status="COMPLETED",terminal=True,orchestration_id="two"))
     assert host["handle"](dict(job=job))["state"] == "unknown"
+
+
+def facts(agent="main"):
+    source=dict(provider="openai",effective=dict(kind="profiles"),
+                profiles=dict(count=1,oauth=1,apiKey=0,token=0))
+    report=dict(agentId=agent,resolvedDefault="openai/model",fallbacks=[],
+                auth=dict(providers=[source],unusableProfiles=[],
+                          shellEnvFallback=dict(enabled=False,appliedKeys=[])))
+    gateway=dict(providers=[dict(provider="openai",status="ok",
+                 profiles=[dict(type="oauth",status="ok",planLabel="Plus",email="secret")])])
+    return report,gateway
+
+
+@pytest.mark.parametrize("case",["key","expired","fallback","mixed","unknown","cooldown","wrong_agent","ambiguous"])
+def test_subscription_fails_closed(host,case):
+    report,gateway=facts()
+    account=gateway["providers"][0]["profiles"][0]
+    if case=="key":
+        report["auth"]["providers"][0]["env"]={"source":"OPENAI_API_KEY"}
+    if case=="expired": account["status"]="expired"
+    if case=="fallback": report["fallbacks"]=["anthropic/other"]
+    if case=="mixed": report["auth"]["providers"][0]["profiles"]["apiKey"]=1
+    if case=="unknown": account.pop("planLabel")
+    if case=="cooldown": account["cooldownUntil"]=1000
+    if case=="wrong_agent": report["agentId"]="reviewer"
+    if case=="ambiguous": gateway["providers"][0]["profiles"].append(account)
+    with pytest.raises(ValueError):
+        host["verify_agent"]("main",{"openai/model"},report,gateway)
+
+
+def test_claude_cli_requires_native_subscription(host):
+    report,gateway=facts()
+    report.update(resolvedDefault="claude-cli/model")
+    report["auth"]["providers"]=[]
+    row=dict(provider="claude-cli",status="ok",profiles=[],nativeAuth=dict(kind="subscription"))
+    gateway["providers"]=[row]
+    assert host["verify_agent"]("main",{"claude-cli/model"},report,gateway)=={"claude-cli"}
+    row["nativeAuth"]["kind"]="api"
+    with pytest.raises(ValueError):
+        host["verify_agent"]("main",{"claude-cli/model"},report,gateway)
+
+
+def test_no_inference_and_all_roles(host):
+    agents=["main","executor","reviewer"]
+    host["subscription_routes"]=lambda env:{a:{"openai/model"} for a in agents}
+    seen=[]
+    def call(args,*_):
+        if "models.authStatus" in args:
+            agent=json.loads(args[args.index("--params")+1])["agentId"]
+            seen.append(agent)
+            return json.dumps(facts(agent)[1])
+        assert args[1:3]==["models","status"] and "--probe" not in args
+        return json.dumps(facts(args[4])[0])
+    host.update(call=call,runtime=lambda:{})
+    assert host["handle"]({"check":"subscription"})=={"state":"chatgpt"}
+    assert seen==agents
+    assert not host["STORE"].exists()
+
+
+def test_failed_plan_check_can_be_retried_without_running_models(host):
+    queues=[]
+    def call(args,*_):
+        if "--check-gateway" in args:
+            return json.dumps(dict(gateway_authenticated=True,skill_registry_available=True))
+        assert args[0]=="/usr/bin/systemd-run"
+        queues.append(args)
+    host.update(call=call,subscription_check=lambda env:"unverified")
+    data=dict(request(),billing="subscription")
+    job=host["handle"](data)["job"]
+    host["execute"](job)
+    assert not (host["STORE"]/job/"project").exists()
+    assert host["handle"]({"job":job})["state"]=="unverified"
+    assert host["handle"](data)["state"]=="queued"
+    assert host["handle"](data)["job"]==job
+    assert len(queues)==2

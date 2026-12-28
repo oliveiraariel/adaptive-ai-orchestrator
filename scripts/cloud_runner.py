@@ -1,4 +1,5 @@
 """Single-user Adaptive execution host. JSON over SSH stdin, never a shell API."""
+import fcntl
 import hashlib
 import json
 import os
@@ -37,7 +38,7 @@ def load(path):
 
 
 def validate(data):
-    check(set(data) == {"repo", "sha", "objective"})
+    check(set(data) == {"repo", "sha", "objective", "billing"} and data["billing"] in ("subscription", "metered"))
     repo = data["repo"]
     check(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", repo))
     check(repo in ALLOW.read_text().splitlines())
@@ -79,6 +80,73 @@ def runtime():
     return env
 
 
+def subscription_routes(env):
+    # Read the same immutable revision the managed Adaptive installation uses.
+    program = """import json, sys
+sys.path.insert(0, sys.argv[1])
+from application.role_routes import active_revision, load_routes, ROLES
+from application.execution_profiles import load_selection_policy
+if load_selection_policy().default_profile != "equilibrio":
+    raise ValueError()
+rev = active_revision()
+routes = load_routes(rev) if rev else {r:{"model":"openai/gpt-6.3-astra"} for r in ROLES}
+print(json.dumps({k:v["model"] for k,v in routes.items()}))
+"""
+    models = json.loads(call([PYTHON, "-I", "-c", program, str(ENGINE/"src")], env, 10))
+    return {"main": {models["planner"], models["chat"], models["direct"]},
+            "executor": {models[r] for r in ("worker1","worker2","worker3","specialist","direct")},
+            "reviewer": {models["reviewer"]}}
+
+
+def verify_agent(agent, models, report, gateway):
+    check(report["agentId"] == agent and report["fallbacks"] == [])
+    auth = report["auth"]
+    check(not auth["shellEnvFallback"]["enabled"] and not auth["shellEnvFallback"]["appliedKeys"])
+    providers = {model.split("/")[0] for model in models | {report["resolvedDefault"]}}
+    check(providers <= {"openai", "claude-cli"})
+    for name in providers:
+        rows = [r for r in gateway["providers"] if r["provider"] == name]
+        check(len(rows) == 1 and rows[0]["status"] == "ok")
+        row = rows[0]
+        check(not any(p.get("provider") == name for p in auth["unusableProfiles"]))
+        sources = [s for s in auth["providers"] if s["provider"] == name]
+        check(not any(s.get("env") or s.get("modelsJson") for s in sources))
+        if name == "claude-cli":
+            check(row["nativeAuth"]["kind"] == "subscription" and not row["profiles"])
+            check(not any(s.get("profiles", {}).get("count") or
+                          s.get("effective", {}).get("kind") in ("env","config","models.json")
+                          for s in sources))
+        else:
+            check(len(sources) == 1 and sources[0]["effective"]["kind"] == "profiles")
+            counts = sources[0]["profiles"]
+            check(counts["count"] == counts["oauth"] == 1 and counts["apiKey"] == counts["token"] == 0)
+            check(not row.get("nativeAuth") and len(row["profiles"]) == 1)
+            account = row["profiles"][0]
+            check(account["type"] == "oauth" and account["status"] == "ok"
+                  and account.get("planLabel") in ("Plus", "Pro", "Business", "Enterprise", "Edu")
+                  and not any(account.get(k) for k in ("blockedUntil","disabledUntil","cooldownUntil")))
+    return providers
+
+
+def subscription_check(env):
+    try:
+        check(not any(env.get(k) for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")))
+        cli = HOME/".local/bin/openclaw"
+        local = env.copy()
+        local.pop("OPENCLAW_GATEWAY_URL", None)
+        found = set()
+        for agent, models in subscription_routes(env).items():
+            report = json.loads(call([cli, "models", "status", "--agent", agent, "--json"], local, 35))
+            gateway = json.loads(call([cli, "gateway", "call", "models.authStatus",
+                                       "--expect-url", "ws://127.0.0.1:18789", "--params",
+                                       json.dumps({"agentId": agent}), "--json"], local, 35))
+            found.update(verify_agent(agent, models, report, gateway))
+        check(found)
+        return "plans" if len(found) > 1 else ("chatgpt" if "openai" in found else "claude")
+    except Exception:
+        return "unverified"
+
+
 def session(root, env):
     # The CLI treats OPENCLAW_GATEWAY_URL as an external override requiring
     # separate credentials. Resolve the managed local config and pin its URL.
@@ -108,6 +176,11 @@ def execute(job):
         bridge = [PYTHON, "-I", BRIDGE]
         probe = json.loads(call([*bridge, "--check-gateway"], env))
         check(probe["gateway_authenticated"] is True and probe["skill_registry_available"] is True)
+        if data["billing"] == "subscription":
+            save(state, dict(state="checking"))
+            if subscription_check(env) == "unverified":
+                save(state, dict(state="unverified"))
+                return
         stage = "checkout"
         save(state, dict(state=stage))
         checkout(root, data)
@@ -151,6 +224,8 @@ def execute(job):
 
 def handle(request):
     check(isinstance(request, dict))
+    if request == {"check": "subscription"}:
+        return dict(state=subscription_check(runtime()))
     if set(request) == {"job"}:
         job = request["job"]
         check(re.fullmatch(ID, job))
@@ -158,12 +233,18 @@ def handle(request):
         job = validate(request)
         folder = STORE/job
         STORE.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            folder.mkdir(mode=0o700)
-        except FileExistsError:
-            check(load(folder/"request") == request)
-        else:
-            save(folder/"request", request)
+        with (STORE/(job+".lock")).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                folder.mkdir(mode=0o700)
+            except FileExistsError:
+                check(load(folder/"request") == request)
+                # Only an explicit resend after a failed plan check may requeue.
+                previous = load(folder/"state")["state"]
+                if previous != "unverified" or (folder/"project").exists():
+                    return handle({"job":job})
+            else:
+                save(folder/"request", request)
             save(folder/"state", dict(state="queued"))
             try:
                 call(["/usr/bin/systemd-run", "--user", "--quiet", "--collect",

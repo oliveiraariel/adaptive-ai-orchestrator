@@ -22,15 +22,27 @@ chmod 600 "$HOME/.config/adaptive-cloud/repositories"
 O receptor aceita apenas JSON em stdin. Exemplo de envio com valores ilustrativos e consulta subsequente em chamadas separadas.
 
 ```json
-{"repo":"dono/projeto","sha":"0123456789012345678901234567890123456789","objective":"Revisar os testes de cadastro"}
+{"repo":"dono/projeto","sha":"0123456789012345678901234567890123456789","objective":"Revisar os testes de cadastro","billing":"subscription"}
 ```
 
 ```json
 {"job":"0123456789abcdef0123456789abcdef"}
 ```
 
-Cada combinação exata de entrada reserva um identificador em `~/.local/state/adaptive-cloud/<id>`. Repetir a entrada consulta a mesma reserva, inclusive após falha. A fila usa uma unidade transitória `adaptive-cloud-<id>.service`. Consulte `journalctl --user -u adaptive-cloud-<id>.service` e o Control Room do servidor se o estado não avançar. Não remova uma reserva sem verificar processos ativos e preservar os resultados. Reinício do host não reinicia automaticamente a unidade transitória.
+Cada combinação exata de entrada, incluindo o modo de cobrança, reserva um identificador em `~/.local/state/adaptive-cloud/<id>`. Repetir a entrada consulta a mesma reserva. A exceção é um reenvio explícito após recusa de assinatura, antes de iniciar o projeto. A fila usa uma unidade transitória `adaptive-cloud-<id>.service`. Consulte `journalctl --user -u adaptive-cloud-<id>.service` e o Control Room do servidor se o estado não avançar. Não remova uma reserva sem verificar processos ativos e preservar os resultados. Reinício do host não reinicia automaticamente a unidade transitória.
 
 O trabalhador verifica Gateway e catálogo de skills, baixa a revisão em HEAD destacado sob `project/`, cria uma sessão real de main e entrega o objetivo à Bridge em modo multiagente, com até três executores por orquestração. O perfil do servidor decide as rotas. A consulta usa o checkpoint do Adaptive quando disponível. Estados intermediários refletem o último evento conhecido. Uma saída sem evidência de conclusão não confirma sucesso.
 
 O receptor não publica resultados nem executa push automático. Inspecione no servidor o diretório do trabalho, os registros de execução e as alterações antes de integrar. A sessão usada para a admissão remota é independente de conversas locais. Provisionamento automático, faturamento e sincronização de perfis entre máquinas estão fora desta entrega.
+
+## Fase 10 · Admissão por assinatura
+
+Atualize o receptor e o cliente juntos. A consulta anterior por identificador continua disponível. Cada envio novo exige o campo billing. O valor padrão do DevStation é `subscription`. A exceção `metered` permite rotas cobradas e exige autorização no cliente para cada envio. O receptor confia no titular da chave SSH para essa escolha. Mudar o modo cria outra reserva.
+
+A consulta `{"check":"subscription"}` inspeciona o perfil Equilíbrio, as rotas ativas e as fontes de autenticação do Orquestrador, Executor e Revisor. Ela usa models status e models.authStatus, sem --probe, checkout ou inferência. Retorna apenas chatgpt, claude, plans ou unverified. Em caso de recusa, verifique no servidor as contas dos três agentes, a existência de chaves de API no ambiente e os modelos alternativos.
+
+- OpenAI exige uma conta OAuth válida e um plano reconhecido. O acesso via chave de API não comprova assinatura.
+- Claude exige a rota explícita claude-cli e autenticação nativa indicada como assinatura. Uma rota anthropic genérica pode usar API e fica de fora.
+- A conferência inclui os modelos padrão dos agentes. Um perfil misto pode exigir mais de uma conta. Rotas ausentes, fontes ambíguas e modelos alternativos impedem a admissão no modo por assinatura.
+
+O trabalhador repete a verificação antes de baixar a revisão. Após corrigir uma recusa, envie novamente os mesmos dados. Consultar o estado não envia outra tarefa. A verificação é pontual. Ela não mede saldo, não bloqueia compras de créditos no provedor e não garante que o plano cobrirá toda solicitação. Evite alterar o perfil ou as contas durante uma execução. Não habilite créditos extras se quiser se limitar à franquia.
