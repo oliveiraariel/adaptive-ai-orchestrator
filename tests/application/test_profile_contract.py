@@ -39,3 +39,29 @@ def test_protocol():
     assert request(dict(op="validate",version=1,profiles=[sample()])) == {"validated":1}
     with pytest.raises(ValueError):
         request(dict(op="validate",version=2,profiles=[]))
+
+
+def test_store_round_trip(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from application.role_routes import active_revision, load_routes
+
+    def call(op, **kw):
+        return request(dict(version=1, op=op, **kw))
+
+    original = call("list")
+    saved = call("save", profile=sample(), stamp=original["stamp"])
+    key = saved["selected"]
+    assert call("delete", id=key, stamp=original["stamp"]) == {"conflict":True}
+    with pytest.raises(ValueError):
+        call("activate", id=key, profile=sample(), stamp=saved["stamp"])
+    active = call("activate", id=key, profile=sample(), stamp=saved["stamp"], authorized=True)
+    rev = active_revision()
+    assert load_routes(rev) == sample()["routes"]
+    assert call("delete", id=key, stamp=active["stamp"])["conflict"]
+    reset = call("activate", id="equilibrio", profile=original["profiles"]["equilibrio"],
+                 stamp=active["stamp"])
+    assert active_revision() is None
+    call("delete", id=key, stamp=reset["stamp"])
+    assert call("list") == original
+    assert load_routes(rev) == sample()["routes"]
+    assert not (tmp_path / ".openclaw").exists()

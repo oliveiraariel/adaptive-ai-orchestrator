@@ -1,4 +1,4 @@
-"""Read-only JSON protocol. No file writes, provider calls or permissions granted."""
+"""JSON protocol. No OpenClaw writes, provider calls or permissions granted."""
 import json
 import re
 import sys
@@ -54,6 +54,9 @@ def request(data):
     if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
         raise ValueError("Invalid protocol")
     op = data.get("op")
+    if op in ("list", "save", "delete", "activate"):
+        from application.profile_store import catalog
+        return catalog(data, validate)
     if op == "capabilities":
         return dict(groups=GROUPS, preserved=PRESERVE, roles=ROLES, fields=FIELDS,
                     levels=LEVELS, purposes=PURPOSES, session={"orchestrator": FIELDS},
@@ -79,7 +82,7 @@ def main():
         if len(raw) > 1000000:
             raise ValueError("Too large")
         print(json.dumps(dict(version=1, result=request(json.loads(raw)))))
-    except (ValueError, TypeError, KeyError, RecursionError):
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
         print(json.dumps(dict(version=1, error="invalid_request")))
         return 2
     return 0

@@ -11,7 +11,7 @@ The existing scheduler owns specialist admission, direct takeover and the final 
 Execute `python -I -m adaptive_orchestrator.profile_contract` no ambiente instalado.
 Uma requisição JSON por stdin, resposta JSON em stdout. Exemplo
 `{"version":1,"op":"capabilities"}`. Sucesso retorna version e result.
-Entrada inválida retorna invalid_request e código 2. Nenhuma operação grava arquivos.
+Entrada inválida retorna invalid_request e código 2. As operações de catálogo abaixo usam armazenamento privado.
 
 - validate recebe profiles (até 65, incluindo o padrão) e verifica ida e volta.
 - project recebe profile v1 completo. Um campo ausente nos executores significa
@@ -22,3 +22,12 @@ Entrada inválida retorna invalid_request e código 2. Nenhuma operação grava 
   com model e thinking efetivos e pedir "$session" em cada campo do orquestrador.
   A resolução é explícita por execução. Não há captura automática da sessão,
   autorização de execução, validação de disponibilidade no provedor ou mudança no OpenClaw.
+
+## Catálogo compartilhado
+
+Use list para ler profiles, active e stamp. Envie stamp em cada alteração.
+save recebe profile e id opcional. Omitir id cria uma entrada. Para duplicar,
+envie a cópia com outro nome. delete exige id. activate exige id e profile
+idêntico ao salvo, além de authorized=true para perfis personalizados.
+Em caso de conflict, releia antes de editar. O perfil ativo permanece imutável.
+Novos projetos leem o ponteiro active. Revisões anteriores permanecem intactas.
